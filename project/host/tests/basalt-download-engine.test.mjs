@@ -17,11 +17,12 @@ test('download preferences default to 128 adaptive connections and invalid input
   const reopened=createDownloadEngine({directory:d});t.after(()=>reopened.close());assert.equal(reopened.state().settings.connections,64);assert.equal(reopened.state().settings.maxFiles,3);
 });
 test('large model transfers can reach 128 connections while limiting per-connection buffers',()=>{
-  assert.deepEqual(transferProfile(8*1024**3,128),{connections:128,maxConnections:128,baseChunk:4*1024**2});
-  assert.equal(transferProfile(1024**3,128).connections,96);
-  assert.equal(transferProfile(256*1024**2,128).connections,48);
-  assert.equal(transferProfile(32*1024**2,128).connections,16);
-  assert.equal(transferProfile(8*1024**3,32).connections,32);
+  // Test capacity with explicit RAM; an active local model must not change the expectation.
+  assert.deepEqual(transferProfile(8*1024**3,128,32*1024**3),{connections:128,maxConnections:128,baseChunk:4*1024**2});
+  assert.equal(transferProfile(1024**3,128,32*1024**3).connections,96);
+  assert.equal(transferProfile(256*1024**2,128,32*1024**3).connections,48);
+  assert.equal(transferProfile(32*1024**2,128,32*1024**3).connections,16);
+  assert.equal(transferProfile(8*1024**3,32,32*1024**3).connections,32);
   assert.equal(transferProfile(8*1024**3,128,3*1024**3).connections,40,'bounded streaming windows scale down with available memory');
   assert.equal(transferProfile(8*1024**3,128,32*1024**3).connections,128,'high-memory machines can reach the configured ceiling');
 });
@@ -49,10 +50,16 @@ test('model options validate by engine and remain independent from unsupported c
   assert.deepEqual(validateModelOptions('llama.cpp',{threads:8,batch:512,flashAttention:'auto',mmap:false}),{threads:8,batch:512,flashAttention:'auto',mmap:false});assert.throws(()=>validateModelOptions('ollama',{pleIo:'ram'}),/不支持/);assert.throws(()=>validateModelOptions('strata',{prefill:1}),/提示词/);
 });
 test('engine update verifies CLI compatibility before switching and preserves backend and saved preferences',async t=>{
-  const d=root(t),old=join(d,'old.exe');writeFileSync(old,'old');const archive=Buffer.from('archive fixture'),digest=createHash('sha256').update(archive).digest('hex');let help='--model --ctx-size --n-gpu-layers --parallel --host --port --alias --jinja --threads --batch-size';
-  const manager=createEngineManager({directory:join(d,'manager'),bundledRoot:join(d,'none'),fetcher:async url=>url.includes('api.github.com')?new Response(JSON.stringify([{tag_name:'b200',assets:[{name:'llama-b200-bin-win-vulkan-x64.zip',size:archive.length,digest:'sha256:'+digest,browser_download_url:'https://github.com/ggml-org/llama.cpp/releases/download/b200/llama-b200-bin-win-vulkan-x64.zip'}]}])):new Response(archive),extractArchive:async(_archive,target)=>{mkdirSync(target,{recursive:true});writeFileSync(join(target,'llama-server.exe'),'new');},runExecutable:async(_program,args)=>({stdout:args[0]==='--help'?help:'version'})});t.after(()=>manager.close());manager.save('llama.cpp',{executable:old,backend:'vulkan',threads:6,gpuLayers:14,batch:512,version:'b100'});
+  const d=root(t),old=join(d,'old.exe');writeFileSync(old,'old');const archive=Buffer.from('archive fixture'),digest=createHash('sha256').update(archive).digest('hex');let build='b200',help='--model --ctx-size --n-gpu-layers --parallel --host --port --alias --jinja --threads --batch-size';
+  const manager=createEngineManager({directory:join(d,'manager'),bundledRoot:join(d,'none'),fetcher:async url=>url.includes('api.github.com')?new Response(JSON.stringify([{tag_name:build,assets:[{name:'llama-'+build+'-bin-win-vulkan-x64.zip',size:archive.length,digest:'sha256:'+digest,browser_download_url:'https://github.com/ggml-org/llama.cpp/releases/download/'+build+'/llama-'+build+'-bin-win-vulkan-x64.zip'}]}])):new Response(archive),extractArchive:async(_archive,target)=>{mkdirSync(target,{recursive:true});writeFileSync(join(target,'llama-server.exe'),'new');},runExecutable:async(_program,args)=>({stdout:args[0]==='--help'?help:'version'})});t.after(()=>manager.close());manager.save('llama.cpp',{executable:old,backend:'vulkan',threads:6,gpuLayers:14,batch:512,version:'b100'});
   assert.match((await manager.check('llama.cpp')).assetName,/vulkan/);manager.install('llama.cpp');for(let n=0;n<200&&manager.state().engines.find(e=>e.id==='llama.cpp').job?.state==='running';n++)await new Promise(r=>setTimeout(r,10));let entry=manager.state().engines.find(e=>e.id==='llama.cpp');assert.equal(entry.job.state,'done',entry.job.message);assert.equal(entry.config.gpuLayers,14);assert.equal(entry.config.threads,6);assert.equal(entry.config.backend,'vulkan');assert.equal(entry.version,'b200');const successful=entry.config.executable;
-  help='unsupported';manager.install('llama.cpp');for(let n=0;n<200&&manager.state().engines.find(e=>e.id==='llama.cpp').job?.state==='running';n++)await new Promise(r=>setTimeout(r,10));entry=manager.state().engines.find(e=>e.id==='llama.cpp');assert.equal(entry.job.state,'error');assert.equal(entry.config.executable,successful);assert.match(entry.job.message,/保留原引擎/);
+  help='unsupported';
+  manager.install('llama.cpp');
+  for(let n=0;n<200&&manager.state().engines.find(e=>e.id==='llama.cpp').job?.state==='running';n++)await new Promise(r=>setTimeout(r,10));
+  entry=manager.state().engines.find(e=>e.id==='llama.cpp');
+  assert.equal(entry.job.skipped,true);
+  assert.equal(entry.config.executable,successful);
+  build='b201';manager.install('llama.cpp');for(let n=0;n<200&&manager.state().engines.find(e=>e.id==='llama.cpp').job?.state==='running';n++)await new Promise(r=>setTimeout(r,10));entry=manager.state().engines.find(e=>e.id==='llama.cpp');assert.equal(entry.job.state,'error');assert.equal(entry.config.executable,successful);assert.match(entry.job.message,/保留原引擎/);
 });
 test('atomic model save accepts all presets and persists per-engine tuning without rewriting weights',async t=>{
   const d=root(t),config=join(d,'config.json'),file=join(d,'model.gguf');writeFileSync(config,'{"models":[]}');ggufFixture(file);const original=readFileSync(file),previous=process.env.BASALT_CONFIG;process.env.BASALT_CONFIG=config;

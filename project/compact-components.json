@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.2.46",
+  "version": "0.2.47",
   "maxInstallerBytes": 900000000,
   "networkPolicy": "Only selected missing network components may download. Core and bundled tools work offline.",
   "components": [

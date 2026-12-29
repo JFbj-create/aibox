@@ -28,7 +28,7 @@ public static class BasaltLifecycle {
     string windows=Environment.GetFolderPath(Environment.SpecialFolder.Windows);
     if(!String.IsNullOrEmpty(windows) && Under(root,windows))throw new IOException("不能安装到 Windows 系统目录。");
     if(File.Exists(Path.Combine(root,"AGENTS.md")) && Directory.Exists(Path.Combine(root,"host","src")))throw new IOException("请选择源码目录以外的独立安装文件夹。");
-    if(File.Exists(Path.Combine(root,"work","project","AGENTS.md")) && File.Exists(Path.Combine(root,"work","project","host","package.json")))throw new IOException("此目录包含源码与发布文件，请使用其下的 Basalt 子目录安装。");
+    if(File.Exists(Path.Combine(root,"work","project","AGENTS.md")) && File.Exists(Path.Combine(root,"work","project","host","package.json")))throw new IOException("此目录包含源码与发布文件，请使用其下的 aibox 子目录安装。");
     foreach(string profile in ProfileDirectories())if(Same(root,profile)||Under(root,profile))throw new IOException("请选择聊天与缓存目录以外的独立软件安装位置。");
     for(string current=root;!String.IsNullOrEmpty(current);current=Path.GetDirectoryName(current))
       if(Directory.Exists(current) && (File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)throw new IOException("安装目录不能经过目录链接，请选择实际磁盘路径。");
@@ -36,16 +36,16 @@ public static class BasaltLifecycle {
   }
   public static void RegisterFiles(string root) {
     root=CheckInstallRoot(root);
-    if(!File.Exists(Path.Combine(root,"BasaltLauncher.exe")))throw new IOException("未找到 Basalt 主程序，无法完成安装配置。");
-    var record=new Dictionary<string,object>{{"product","Basalt"},{"schema",1},{"root",root},{"version","0.2.46"}};
+    if(!File.Exists(Path.Combine(root,"BasaltLauncher.exe")))throw new IOException("未找到 aibox 主程序，无法完成安装配置。");
+    var record=new Dictionary<string,object>{{"product","Basalt"},{"schema",1},{"root",root},{"version","0.2.47"}};
     File.WriteAllText(Path.Combine(root,Marker),new JavaScriptSerializer().Serialize(record),new UTF8Encoding(false));
   }
   public static void ValidateInstalledRoot(string root) {
     root=CheckInstallRoot(root);
     string marker=Path.Combine(root,Marker);
-    if(!File.Exists(marker) || new FileInfo(marker).Length>8192 || (File.GetAttributes(marker)&FileAttributes.ReparsePoint)!=0)throw new IOException("未找到有效的 Basalt 安装标记，已停止清理。");
+    if(!File.Exists(marker) || new FileInfo(marker).Length>8192 || (File.GetAttributes(marker)&FileAttributes.ReparsePoint)!=0)throw new IOException("未找到有效的 aibox / Basalt 安装标记，已停止清理。");
     var record=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(marker,Encoding.UTF8));
-    if(Convert.ToString(record["product"])!="Basalt" || Convert.ToInt32(record["schema"])!=1 || !Same(Convert.ToString(record["root"]),root))throw new IOException("Basalt 安装标记与目录不匹配，已停止清理。");
+    if(Convert.ToString(record["product"])!="Basalt" || Convert.ToInt32(record["schema"])!=1 || !Same(Convert.ToString(record["root"]),root))throw new IOException("aibox / Basalt 安装标记与目录不匹配，已停止清理。");
   }
   static object Invoke(object instance,string method,params object[] args) { return instance.GetType().InvokeMember(method,BindingFlags.InvokeMethod,null,instance,args); }
   static object Read(object instance,string property) { return instance.GetType().InvokeMember(property,BindingFlags.GetProperty,null,instance,null); }
@@ -56,11 +56,15 @@ public static class BasaltLifecycle {
     finally { if(link!=null)Marshal.FinalReleaseComObject(link);if(shell!=null)Marshal.FinalReleaseComObject(shell); }
   }
   public static void SetShortcut(string root,string directory,bool enabled) {
-    root=CheckInstallRoot(root);string file=Path.Combine(directory,"Basalt.lnk"),target=Path.Combine(root,"BasaltLauncher.exe");
+    root=CheckInstallRoot(root);string file=Path.Combine(directory,"aibox.lnk"),target=Path.Combine(root,"BasaltLauncher.exe");
+    // The immutable core and previous releases used Basalt.lnk.
+    // Remove only links owned by this installation before creating the new name.
+    string legacy=Path.Combine(directory,"Basalt.lnk");
+    if(File.Exists(legacy) && Same(ShortcutTarget(legacy),target))File.Delete(legacy);
     if(!enabled){if(File.Exists(file) && Same(ShortcutTarget(file),target))File.Delete(file);return;}
-    if(!File.Exists(target))throw new IOException("未找到快捷方式指向的 Basalt 主程序。");
+    if(!File.Exists(target))throw new IOException("未找到快捷方式指向的 aibox 主程序。");
     Directory.CreateDirectory(directory);object shell=null,link=null;
-    try {shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));link=Invoke(shell,"CreateShortcut",file);Write(link,"TargetPath",target);Write(link,"WorkingDirectory",root);Write(link,"IconLocation",target+",0");Write(link,"Description","打开 Basalt");Invoke(link,"Save");}
+    try {shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));link=Invoke(shell,"CreateShortcut",file);Write(link,"TargetPath",target);Write(link,"WorkingDirectory",root);Write(link,"IconLocation",target+",0");Write(link,"Description","打开 aibox");Invoke(link,"Save");}
     finally {if(link!=null)Marshal.FinalReleaseComObject(link);if(shell!=null)Marshal.FinalReleaseComObject(shell);}
     if(!File.Exists(file) || !Same(ShortcutTarget(file),target))throw new IOException("快捷方式创建失败："+file);
   }
@@ -116,16 +120,16 @@ public static class BasaltLifecycle {
   public static void RemoveOwnedShortcuts(string root,IEnumerable<string> directories) {
     foreach(string directory in directories){
       if(String.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))continue;
-      foreach(string file in new[]{Path.Combine(directory,"Basalt.lnk"),Path.Combine(directory,"Basalt","Basalt.lnk")})
+      foreach(string file in new[]{Path.Combine(directory,"aibox.lnk"),Path.Combine(directory,"aibox","aibox.lnk"),Path.Combine(directory,"Basalt.lnk"),Path.Combine(directory,"Basalt","Basalt.lnk")})
         if(File.Exists(file)){string target=ShortcutTarget(file);if(!String.IsNullOrWhiteSpace(target) && Under(target,root))File.Delete(file);}
-      string group=Path.Combine(directory,"Basalt");if(Directory.Exists(group) && Directory.GetFileSystemEntries(group).Length==0)Directory.Delete(group);
+      foreach(string name in new[]{"aibox","Basalt"}){string group=Path.Combine(directory,name);if(Directory.Exists(group) && Directory.GetFileSystemEntries(group).Length==0)Directory.Delete(group);}
     }
   }
   public static void CleanFiles(string root,IEnumerable<string> profiles,IEnumerable<string> shortcutDirectories,bool keepData) {
     root=Full(root);ValidateInstalledRoot(root);
     // No deletion starts until the entire requested profile scope is checked.
     var checkedProfiles=new List<string>();
-    foreach(string path in profiles){string full=Full(path);string name=Path.GetFileName(full);if(name!="BasaltLauncher" && name!="local.basalt.launcher")throw new IOException("个人数据清理目录不属于 Basalt。");if(Same(full,root)||Under(root,full))throw new IOException("个人数据目录与安装目录冲突。");checkedProfiles.Add(full);}
+    foreach(string path in profiles){string full=Full(path);string name=Path.GetFileName(full);if(name!="BasaltLauncher" && name!="local.basalt.launcher")throw new IOException("个人数据清理目录不属于 aibox。");if(Same(full,root)||Under(root,full))throw new IOException("个人数据目录与安装目录冲突。");checkedProfiles.Add(full);}
     if(!keepData)foreach(string path in checkedProfiles)RemoveTree(path);
     RemoveOwnedShortcuts(root,shortcutDirectories);
     foreach(string entry in Directory.GetFileSystemEntries(root)){

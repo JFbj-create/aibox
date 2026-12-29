@@ -30,19 +30,19 @@ try {
     $menu=Join-Path $taskPayload 'fake-start-menu'
     [BasaltLifecycle]::SetShortcut($root,$desktop,$true)
     [BasaltLifecycle]::SetShortcut($root,$menu,$true)
-    foreach($folder in @($desktop,$menu)){Require ([BasaltLifecycle]::Same([BasaltLifecycle]::ShortcutTarget((Join-Path $folder 'Basalt.lnk')),(Join-Path $root 'BasaltLauncher.exe'))) 'Wrong shortcut target.'}
+    foreach($folder in @($desktop,$menu)){Require ([BasaltLifecycle]::Same([BasaltLifecycle]::ShortcutTarget((Join-Path $folder 'aibox.lnk')),(Join-Path $root 'BasaltLauncher.exe'))) 'Wrong shortcut target.'}
     $shell=New-Object -ComObject WScript.Shell
-    $link=$shell.CreateShortcut((Join-Path $desktop 'Basalt.lnk'))
+    $link=$shell.CreateShortcut((Join-Path $desktop 'aibox.lnk'))
     try {Require ([BasaltLifecycle]::Same($link.WorkingDirectory,$root)) 'Wrong shortcut working directory.';Require ($link.IconLocation -eq ((Join-Path $root 'BasaltLauncher.exe')+',0')) 'Shortcut does not use the application icon.'}
     finally {[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link);[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)}
     [BasaltLifecycle]::SetShortcut($root,$desktop,$false)
-    Require (!(Test-Path -LiteralPath (Join-Path $desktop 'Basalt.lnk'))) 'Unchecked desktop option left an owned shortcut.'
+    Require (!(Test-Path -LiteralPath (Join-Path $desktop 'aibox.lnk'))) 'Unchecked desktop option left an owned shortcut.'
   }
   Check 'Disabling shortcuts preserves another installation shortcut' {
     $root=Root 'app-one';$other=Root 'app-two';$desktop=Join-Path $taskPayload 'foreign-desktop'
     [BasaltLifecycle]::SetShortcut($other,$desktop,$true)
     [BasaltLifecycle]::SetShortcut($root,$desktop,$false)
-    Require ([BasaltLifecycle]::Same([BasaltLifecycle]::ShortcutTarget((Join-Path $desktop 'Basalt.lnk')),(Join-Path $other 'BasaltLauncher.exe'))) 'Another installation shortcut was removed.'
+    Require ([BasaltLifecycle]::Same([BasaltLifecycle]::ShortcutTarget((Join-Path $desktop 'aibox.lnk')),(Join-Path $other 'BasaltLauncher.exe'))) 'Another installation shortcut was removed.'
   }
   Check 'Full cleanup removes installed engines tools chats settings and caches' {
     $root=Root 'full-clean'
@@ -56,7 +56,7 @@ try {
     foreach($profile in $profiles){Require (!(Test-Path -LiteralPath $profile)) 'Personal data was retained during a full uninstall.'}
     Require (!(Test-Path -LiteralPath (Join-Path $root 'engines'))) 'Optional engines remained.'
     Require (!(Test-Path -LiteralPath (Join-Path $root 'tools'))) 'Private tools remained.'
-    Require (!(Test-Path -LiteralPath (Join-Path $desktop 'Basalt.lnk'))) 'Owned shortcut remained.'
+    Require (!(Test-Path -LiteralPath (Join-Path $desktop 'aibox.lnk'))) 'Owned shortcut remained.'
     Require (Test-Path -LiteralPath $external) 'External model library was removed.'
     Require ((Get-ChildItem -LiteralPath $root -Force).Count -eq 2) 'Only the in-place uninstaller and ownership marker should remain for the caller.'
   }

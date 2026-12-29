@@ -52,7 +52,7 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
         let live = true;
         void api.post<{ plan?: { data_folder?: string } }>('/api/native/plan', { family: scan.use.family, model: scan.use.model, gguf_dir: scan.use.gguf_dir, vision: 'no', kv: 'int8' })
             .then(r => { const d = r.plan?.data_folder; if (live && d) { const sep = d.includes(String.fromCharCode(92)) ? String.fromCharCode(92) : '/'; setPreparedTo([d, 'models', QWEN4, 'prepared', b.model].join(sep)); } })
-            .catch(() => { /* the line then says Basalt's own folder */ });
+            .catch(() => { /* the line then says aibox's own folder */ });
         return () => { live = false; };
     }, [scan]);
     async function startVerify() {
@@ -121,7 +121,7 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
                 {build.missing.map(m => <li key={m.name} data-verified="missing"><Icon name="x" size={16}/><span className="files-list__role">{tr(ROLE_LABEL[m.role] ?? 'Other file')}</span><span className="files-list__size">{bytesLabel(m.bytes)}</span><span className="small muted files-list__name">{m.name}</span><span className="small files-list__state">{tr("Missing")}</span></li>)}
             </ul>
             {build.missing.length ? <p className="small">{tr("Download goes to: {0}", [scan.write_to ?? ''])}</p> : null}
-            {build.prepared.length ? <p className="small">{tr("Prepared files go to: {0}", [beside ? (scan.folder ?? '') : preparedTo || tr("Basalt's own folder")])}</p> : null}
+            {build.prepared.length ? <p className="small">{tr("Prepared files go to: {0}", [beside ? (scan.folder ?? '') : preparedTo || tr("aibox's own folder")])}</p> : null}
             {build.prepared.length ? <label className="check-row small"><input type="checkbox" checked={beside} disabled={busy} onChange={e => setBeside(e.target.checked)}/><span>{tr("Write prepared files next to my files")}</span></label> : null}
             {scan.writes_nothing ? <p className="small muted">{tr("Your files are not changed.")}</p> : null}
             {scan.problems.map(p => <p className="small muted" key={p}>{p}</p>)}
@@ -136,7 +136,7 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
             </div>
         </section> : null}
         {scan && !build ? <section className="st-card native-choice">
-            <h2 className="h3">{tr("No model Basalt knows")}</h2>
+            <h2 className="h3">{tr("No model aibox knows")}</h2>
             <ul className="files-list">{scan.files.map(f => <li key={f.path}><Icon name="warning" size={16}/><span className="files-list__role">{tr(ROLE_LABEL[f.role] ?? 'Other file')}</span><span className="files-list__size">{bytesLabel(f.bytes)}</span><span className="small muted files-list__name" title={f.path}>{f.name}</span></li>)}</ul>
             {scan.choices.map(c => <div key={c}><Btn size="sm" icon="folder" onClick={() => void check(c)}>{c}</Btn></div>)}
             {scan.problems.map(p => <p className="small muted" key={p}>{p}</p>)}

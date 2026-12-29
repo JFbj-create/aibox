@@ -166,17 +166,35 @@ export function isContextOverflow(error) {
 /** Normalize provider wording before the Harness decides whether to compact and retry. */
 const kvResourceFailure = error => /elastic KV:|context the KV pool has room for|KV pool had no room|expert.cache.*(?:below|slots|room)/i.test(String(error?.message ?? error ?? ''));
 const kvResourceMessage = '本次请求所需的 KV 与专家缓存超过当前可用的显存或内存预算。请等待其他生成任务结束或释放内存后重试。对话已保留，本次不会反复压缩重试。';
+const resourceFailure = failure => {
+  const detail = String(failure?.message ?? failure ?? '');
+  if (!kvResourceFailure(detail)) return null;
+  if (/(?:GPU|KV) indexer tables/i.test(detail)) {
+    return { code: 'KV_DEVICE_BACKING_FAILED', detail,
+      message: `引擎未能为 KV 索引表腾出显存，对话已保留。这不是所选上下文已满；底层错误：${detail}` };
+  }
+  if (/the image could not be read|the image needs .*expert.cache|image encoder/i.test(detail)) {
+    return { code: 'VISION_MEMORY_EXHAUSTED', detail,
+      message: '图片编码器的显存工作空间不足，无法读取本次图片。这不代表对话已达到所选上下文上限。对话已保留；引擎详细错误见日志。' };
+  }
+  if (/backing new KV pages failed|cannot initialize the array|zeroing new KV pages failed|backing is uncertain|KV mapping could not be restored/i.test(detail) &&
+      !/out of memory|memory allocation|not enough|reserve .*stays free/i.test(detail)) {
+    return { code: 'KV_BACKING_FAILED', detail,
+      message: `引擎初始化或迁移 KV 缓存失败，对话已保留。这不是上下文已满；底层错误：${detail}` };
+  }
+  return { code: 'KV_MEMORY_EXHAUSTED', detail, message: kvResourceMessage };
+};
 export async function* contextAwareStream(iterable) {
   try {
     for await (const chunk of iterable) {
       if (chunk?.type === 'finish' && chunk.reason?.kind === 'error' && kvResourceFailure(chunk.reason.failure)) {
-        yield { ...chunk, reason: { ...chunk.reason, failure: { ...chunk.reason.failure, code: 'KV_MEMORY_EXHAUSTED', detail: chunk.reason.failure?.message, message: kvResourceMessage } } };
+        yield { ...chunk, reason: { ...chunk.reason, failure: { ...chunk.reason.failure, ...resourceFailure(chunk.reason.failure) } } };
       } else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error' && isContextOverflow(chunk.reason.failure)) {
         yield { ...chunk, reason: { ...chunk.reason, failure: { ...chunk.reason.failure, code: 'CONTEXT_WINDOW_EXCEEDED' } } };
       } else yield chunk;
     }
   } catch (error) {
-    if (kvResourceFailure(error)) { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'KV_MEMORY_EXHAUSTED', detail: String(error.message ?? error), message: kvResourceMessage } } }; return; }
+    if (kvResourceFailure(error)) { yield { type: 'finish', reason: { kind: 'error', failure: resourceFailure(error) } }; return; }
     if (!isContextOverflow(error)) throw error;
     yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: String(error.message ?? error) } } };
   }

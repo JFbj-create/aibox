@@ -46,6 +46,19 @@ test('stream wall clock fallback separates first-token latency from decode durat
   assert.equal(m.prefillTps, 4000); assert.equal(m.outputTps, 100); assert.equal(m.ttftMs, 200);
 });
 
+test('host stalls cannot make a fast engine-only timer win over actual streamed generation speed',async()=>{
+ const times=[0,200,4200,4300];
+ const m=await benchmarkRequest(instance,'prompt',{now:()=>times.shift(),fetcher:async()=>streamed([
+  event({choices:[{delta:{content:'A'}}]}),event({choices:[{delta:{content:'B'}}]}),
+  event({...usage,usage:{prompt_tokens:1000,completion_tokens:101}}),'data: [DONE]',
+ ])});
+ assert.equal(m.reportedOutputTps,101);
+ assert.equal(m.streamOutputTps,25);
+ assert.equal(m.outputTps,25);
+ assert.equal(m.timingSource,'engine+stream-wall-clock');
+ assert.equal(m.uncachedPromptTokens,800);
+});
+
 test('truncated streams, absent counters, cache-only prompts and insufficient timings never produce a score', async () => {
   const cases = [
     [event(usage), /中断/],

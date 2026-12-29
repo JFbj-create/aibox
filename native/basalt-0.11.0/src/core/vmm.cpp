@@ -175,12 +175,61 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     return reinterpret_cast<uint8_t*>(p);
 }
 
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* oom) {
+    if (oom) *oom = false;
+    CUmemAllocationProp prop{};
+    size_t gran = 0;
+    if (!va || !bytes || !host_prop(prop, gran) || bytes % gran || (uintptr_t) va % gran) return 0;
+    const Fns& v = fns();
+    CUmemGenericAllocationHandle h = 0;
+    const CUresult created = v.create(&h, bytes, &prop, 0);
+    if (created != CUDA_SUCCESS) {
+        if (oom) *oom = created == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host KV allocation of %llu MiB refused: %s (%d)",
+                          (unsigned long long) (bytes >> 20), error_name(created), (int) created);
+        return 0;
+    }
+    const auto p = reinterpret_cast<CUdeviceptr>(va);
+    const CUresult mapped = v.map(p, bytes, 0, h, 0);
+    if (mapped != CUDA_SUCCESS) {
+        if (oom) *oom = mapped == CUDA_ERROR_OUT_OF_MEMORY;
+        v.release(h);
+        basalt::log::warn("basalt memory", "host KV mapping refused: %s (%d)", error_name(mapped), (int) mapped);
+        return 0;
+    }
+    CUmemAccessDesc access{};
+    access.location = {CU_MEM_LOCATION_TYPE_DEVICE, current_device()};
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (v.set_access(p, bytes, &access, 1) != CUDA_SUCCESS) {
+        v.unmap(p, bytes);
+        v.release(h);
+        return 0;
+    }
+    return h;
+}
+
 void free_host(uint8_t* ptr, uint64_t mapped) {
+    free_host(ptr, mapped, mapped);
+}
+
+void free_host(uint8_t* ptr, uint64_t mapped, uint64_t reserved) {
     if (!ptr) return;
     auto p = reinterpret_cast<CUdeviceptr>(ptr);
     for (uint64_t off = 0; off < mapped; off += kHostPieceBytes)
         fns().unmap(p + off, std::min<uint64_t>(kHostPieceBytes, mapped - off));
-    fns().address_free(p, mapped);
+    fns().address_free(p, reserved);
+}
+
+uint64_t trim_host(uint8_t* ptr, uint64_t mapped, uint64_t keep) {
+    if (!ptr || keep >= mapped) return mapped;
+    const auto p = reinterpret_cast<CUdeviceptr>(ptr);
+    uint64_t remaining = mapped;
+    while (remaining > keep) {
+        const uint64_t at = (remaining - 1) / kHostPieceBytes * kHostPieceBytes;
+        if (at < keep || fns().unmap(p + at, remaining - at) != CUDA_SUCCESS) break;
+        remaining = at;
+    }
+    return remaining;
 }
 
 uint8_t* reserve(uint64_t bytes, uint64_t align) {

@@ -695,10 +695,10 @@ async function announcePortNotice(){
   try{
     const shell=await api.get<{portNotice:{wanted:number;used:number;terminal?:boolean;reserved?:boolean}|null}>('/api/shell');
     /* A model started from the Terminal holds the port (#6278): say that, and that the Terminal's page there needs its own key. */
-    if(shell.portNotice?.terminal)pushToast('warn',tr('A model is already running from the Terminal'),tr('A model started with strata launch is using port {0}, so Basalt opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
+    if(shell.portNotice?.terminal)pushToast('warn',tr('A model is already running from the Terminal'),tr('A model started with strata launch is using port {0}, so aibox opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
     /* Nothing listens on it: the system keeps it back (WSL mirrored networking, Hyper-V, Docker). The port Basalt took is remembered for the next start (#7244). */
-    else if(shell.portNotice?.reserved)pushToast('warn',tr('Port {0} is reserved by the system',[shell.portNotice.wanted]),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Basalt started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
-    else if(shell.portNotice)pushToast('warn',tr('Basalt could not use its port'),tr('Port {0} is used by another program, so Basalt started on port {1}. Your chats stay on disk; close the other program and restart Basalt to return to port {0}.',[shell.portNotice.wanted,shell.portNotice.used]));
+    else if(shell.portNotice?.reserved)pushToast('warn',tr('Port {0} is reserved by the system',[shell.portNotice.wanted]),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. aibox started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
+    else if(shell.portNotice)pushToast('warn',tr('aibox could not use its port'),tr('Port {0} is used by another program, so aibox started on port {1}. Your chats stay on disk; close the other program and restart aibox to return to port {0}.',[shell.portNotice.wanted,shell.portNotice.used]));
   }catch{/* a browser or an older host has no shell */}
 }
 export function setFontFamily(fontFamily:string){set({fontFamily:fontFamily.trim().slice(0,128).replace(/[\x00-\x1f]/g,'')});savePrefs();}
@@ -1550,7 +1550,7 @@ const sessionWriter = createSessionWriter({
     const was = state.sessionSave;
     if (!was || was.reason !== reason || was.failedIds.join() !== failedIds.join()) set({ sessionSave: { failedIds, reason } });
     if (!was && !saveToast) {
-      saveToast = pushToast('error', 'Some chats could not be saved', tr("Basalt's chat storage is full, so the newest changes to {0} chat(s) are only in this window. Delete old chats to make room; they then save by themselves.", [failedIds.length]), {
+      saveToast = pushToast('error', 'Some chats could not be saved', tr("aibox's chat storage is full, so the newest changes to {0} chat(s) are only in this window. Delete old chats to make room; they then save by themselves.", [failedIds.length]), {
         label: 'Copy unsaved chats',
         run: () => { const text = unsavedSessionsJson(); if (text) void copyText(text, '', { toast: (tone, title, body) => { pushToast(tone, title, body || undefined); } }); },
       });
@@ -2381,13 +2381,16 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
 
      The context meter was reading the same empty array, which is why it sat at
      ~350 tokens however long the conversation grew. */
-  const prior = (state.sessions.find((s) => s.id === sessionId)?.messages ?? [])
+  const owner = state.sessions.find(s => s.id === sessionId);
+  const plainLocal = !state.remoteModel && (owner?.preferences?.mode === 'chat' || owner?.preferences?.agent === false);
+  const prior = (owner?.messages ?? [])
     .filter(m => !m.timeSkipId && !m.local)
     .filter((m) => m.role === 'user' || m.role === 'assistant')
     .filter((m) => m.content.trim())
     .map((m) => ({ role: m.role, content: m.content,photos:m.photos }))
-    // Bounded so a long conversation cannot send an unbounded body.
-    .slice(-40);
+    // Local plain chat needs a stable prefix for both KV reuse and summaries.
+    // The agent has its own session history and only needs a short handoff.
+    .slice(plainLocal ? 0 : -40);
   const freshAgentSession = !reattach && !resume && !planStart && prior.length === 0;
   const provisionalTitle = shortTitle(body);
   const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && (state.sessions.find((s) => s.id === sessionId)?.messages.length ?? 0) === 0;
@@ -2450,6 +2453,19 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           let missing=false;
           const built=await Promise.all(prior.map(async(m,index)=>{const included=pictureCheck.ok?(m.photos??[]).filter((_,p)=>imageSlots.has(`${index}:${p}`)):[];const omitted=(m.photos??[]).filter(p=>!included.includes(p));const {found,lost}=await readHistoryPictures(included,photoData);if(lost.length)missing=true;const text=m.content+(omitted.length?`\n[Earlier pictures: ${omitted.map(p=>p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]`:'')+lostPicturesNote(lost);return {role:m.role,content:found.length?[{type:'text',text},...found.map(f=>({type:'image_url',image_url:{url:f.url}}))]:text};}));
           if(missing)pushToast('warn','Some earlier pictures are missing','Pictures from earlier messages are no longer stored in this browser, so the model does not see them in this answer. Attach them again if they matter.');
+          if (plainLocal && built.length) {
+            // Stay within the host's 12 MiB request limit. Avoid encoding the
+            // common small case twice; count real wire bytes only near it.
+            const size = built.reduce((n, row) => n + (typeof row.content === 'string' ? row.content.length : 2_000_000) + 64, body.length);
+            if (size > 1_800_000) {
+              const encoder = new TextEncoder();
+              let left = 12 * 1024 * 1024 - 65536 - encoder.encode(JSON.stringify(body)).length;
+              for (let i = built.length - 1; i >= 0; i--) {
+                left -= encoder.encode(JSON.stringify(built[i])).length + 1;
+                if (left < 0) return built.slice(i + 1);
+              }
+            }
+          }
           return built;
         })(),
         ...(freshAgentSession ? { freshSession: true } : {}),
@@ -2594,6 +2610,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         } else if (type === 'stats') {
           patchAssistant((m) => ({
             ...m,
+            ...(typeof frame.tokensIn === 'number' && Number.isFinite(frame.tokensIn) && frame.tokensIn >= 0 ? { inputTokens: frame.tokensIn } : {}),
+            ...(typeof frame.contextTokens === 'number' && Number.isFinite(frame.contextTokens) && frame.contextTokens >= 0 ? { contextUsed: frame.contextTokens } : {}),
             tokens: typeof frame.tokensOut === 'number' ? frame.tokensOut : m.tokens,
             tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
             promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,
@@ -2601,7 +2619,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         } else if (type === 'context') {
           // What the context holds after each model request of an agent turn: the meter follows the turn instead of waiting for its end.
           const used = Number(frame.contextTokens), max = Number(frame.contextMax);
-          if (Number.isFinite(used) && used > 0) patchAssistant((m) => ({ ...m, contextUsed: used, ...(Number.isFinite(max) && max > 0 ? { contextMax: max } : {}) }));
+          if (typeof frame.contextTokens === 'number' && Number.isFinite(used) && used >= 0) patchAssistant((m) => ({ ...m, contextUsed: used, ...(Number.isFinite(max) && max > 0 ? { contextMax: max } : {}) }));
         } else if (type === 'error') {
           clearStatus(sessionId);
           // A sentence the host wrote for the person (it carries its catalog key) is shown in their language as it is; anything else is made plain here.
@@ -2627,7 +2645,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
             tokens: typeof frame.tokensOut === 'number' ? frame.tokensOut : undefined,
             ttftMs: typeof frame.ttftMs === 'number' ? frame.ttftMs : undefined,
             inputTokens: typeof frame.tokensIn === 'number' ? frame.tokensIn : undefined,
-            contextUsed: typeof frame.contextTokens === 'number' ? frame.contextTokens : undefined,
+            contextUsed: typeof frame.contextTokens === 'number' && Number.isFinite(frame.contextTokens) && frame.contextTokens >= 0 ? frame.contextTokens : m.contextUsed,
             usageSource: frame.usageSource === 'reported' || frame.usageSource === 'demo' ? frame.usageSource : 'unavailable',
             tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
             promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,

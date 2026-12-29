@@ -107,14 +107,14 @@ test('engine update does not unload an adopted active model and selects new vers
 });
 test('client install is never applied after a failed signed download', async t => {
   const root = await temporary(t); let applied = false;
-  const control = createNativeControl({ directory: root, appUpdater: { check: async () => ({ available: true, version: '0.2.36' }), download: async () => { throw new Error('invalid signature'); }, apply: async () => { applied = true; } } });
+  const control = createNativeControl({ directory: root, appUpdater: { check: async () => ({ available: true, version: '99.0.0' }), download: async () => { throw new Error('invalid signature'); }, apply: async () => { applied = true; } } });
   t.after(() => control.close()); await control.refresh(); control.operation('update-strata'); const job = await waitJob(control);
   assert.equal(job.state, 'error'); assert.equal(applied, false); assert.match(job.error, /signature/);
   assert.equal((await readdir(root)).includes('basalt-update-resume.json'), false);
 });
 test('agent work is resumed if installation fails after the update pause', async t => {
   const root = await temporary(t), calls = [];
-  const control = createNativeControl({ directory: root, beforeUpdate: async () => { calls.push('pause'); }, afterUpdate: async () => { calls.push('resume'); }, appUpdater: { check: async () => ({ available: true, version: '0.2.36' }), download: async () => { calls.push('download'); }, apply: async () => { calls.push('apply'); throw new Error('installer could not start'); } } });
+  const control = createNativeControl({ directory: root, beforeUpdate: async () => { calls.push('pause'); }, afterUpdate: async () => { calls.push('resume'); }, appUpdater: { check: async () => ({ available: true, version: '99.0.0' }), download: async () => { calls.push('download'); }, apply: async () => { calls.push('apply'); throw new Error('installer could not start'); } } });
   t.after(() => control.close()); await control.refresh(); control.operation('update-strata'); const job = await waitJob(control);
   assert.equal(job.state, 'error'); assert.deepEqual(calls, ['download', 'pause', 'apply', 'resume']);
   assert.equal((await readdir(root)).includes('basalt-update-resume.json'), false);

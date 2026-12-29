@@ -28,15 +28,26 @@ export function StatusLine({
 }) {
   const frame = useLiveStatus(sessionId);
   const engineSnap = useNative(n => {
-    const inst = n?.instances?.find(i => i.id === n.defaultId && i.status === 'ready')
-      ?? n?.instances?.find(i => i.status === 'ready');
-    if (!inst) return '';
-    const live = inst.metrics?.live as { state?: string; tps?: number; predicted_per_second?: number; prompt_per_second?: number } | undefined;
-    const phase = live?.state ?? inst.phase ?? 'idle';
-    const speed = Number(live?.tps ?? live?.predicted_per_second ?? live?.prompt_per_second ?? 0) || 0;
-    return `${phase}|${speed > 0 ? speed.toFixed(1) : ''}`;
+    const ready = n?.instances.filter(i => i.status === 'ready') ?? [];
+    for (const inst of ready) {
+      const live = inst.metrics?.live;
+      const slots: { session_id?: string; state?: string; is_processing?: boolean; prefill_done?: number; prompt_tokens?: number; tok_s?: number }[] =
+        Array.isArray(live?.slot_details) ? live.slot_details : [];
+      const own = slots.find(s => s.is_processing && sessionId && s.session_id === sessionId);
+      const single = ready.length === 1 && !(live?.running > 1) && !slots.some(s => s.is_processing && s.session_id);
+      if (!own && !single) continue;
+      const phase = own?.state ?? live?.state ?? inst.phase ?? 'idle';
+      const reading = ['prompt', 'reading', 'prefill'].includes(phase);
+      const speed = reading ? live?.prefill_tok_s_mean ?? live?.prompt_per_second : own?.tok_s ?? live?.tok_s ?? live?.tps ?? live?.predicted_per_second;
+      const done = own?.prefill_done ?? (single ? live?.prompt_read : null);
+      const total = own?.prompt_tokens ?? (single ? live?.prompt_total : null);
+      const progress = reading && Number.isFinite(done) && total > 0 && done >= 0 && done <= total
+        ? '预填充 ' + done.toLocaleString() + ' / ' + total.toLocaleString() + ' · ' + Math.floor(done * 100 / total) + '%' : '';
+      return [phase, speed > 0 && (!own || !reading || live?.running === 1) ? Number(speed).toFixed(1) : '', progress].join('|');
+    }
+    return '';
   });
-  const [enginePhase, engineSpeedRaw] = engineSnap ? engineSnap.split('|') : ['', ''];
+  const [enginePhase, engineSpeedRaw, progress] = engineSnap.split('|');
   const engineSpeed = engineSpeedRaw ? Number(engineSpeedRaw) : null;
 
   const [now, setNow] = useState(() => Date.now());
@@ -64,12 +75,16 @@ export function StatusLine({
   if (!frame) return null;
 
   const silentSec = Math.floor(Math.max(0, now - lastActivityRef.current) / 1000);
-  const stalled = frame.phase === 'waiting' && (!enginePhase || enginePhase === 'idle') && silentSec >= 45;
-  const shownTps: number | null = !stalled
+  const stalled = frame.phase === 'waiting' && frame.code !== 'local-queued' && (!enginePhase || enginePhase === 'idle') && silentSec >= 45;
+  const streamRate = frame.code === 'local-prefill' ? Number(frame.args?.prefillRate) : 0;
+  const shownTps: number | null = streamRate > 0 ? streamRate : !stalled
     ? (typeof tps === 'number' && tps > 0 ? tps : engineSpeed && engineSpeed > 0 ? engineSpeed : null)
     : null;
   const effectivePhase = (frame.phase === 'answering' && hasContent === false && hasReasoning) ? 'thinking' : frame.phase;
-  const label = activeStatusWords(frame, rotation, {
+  const prefill = frame.code === 'local-prefill' ? frame.text : frame.phase === 'waiting' && frame.code !== 'local-queued' ? progress : '';
+  const tool = frame.phase === 'tool' && frame.args?.tool;
+  const toolSeconds = Math.floor(((frame.elapsedMs ?? 0) + Math.max(0, now - frame.receivedAt)) / 1000);
+  const label = prefill || (tool && toolSeconds >= 5 ? '正在等待工具 ' + tool + ' · ' + toolSeconds + ' 秒' : activeStatusWords(frame, rotation, {
     stageTitle,
     completedStages,
     enginePhase: enginePhase || null,
@@ -77,13 +92,13 @@ export function StatusLine({
     stalledSec: stalled ? silentSec : 0,
     hasContent,
     hasReasoning,
-  });
+  }));
 
   return (
     <div className="live-status" data-phase={effectivePhase} data-stalled={stalled ? 'true' : undefined} aria-live="off">
       <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
       <span className="live-status__verb" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
-      {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
+      {shownTps && (prefill || frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
         ? <span className="live-status__speed">{shownTps.toFixed(1)} tok/s</span>
         : null}
       <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>

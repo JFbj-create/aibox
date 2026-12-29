@@ -52,7 +52,16 @@ export function gpuAllocationPlan(model, options, cards, metadata) {
   return { automatic, reserveMiB, freeMiB, availableMiB, estimatedLayers, blockCount: layers > 0 ? layers : null, batch: options.batch ?? 512, ubatch: options.ubatch ?? 128 };
 }
 
-export function gpuRetryOptions(options, plan, attempt) {
+export function gpuRetryOptions(options, plan, attempt, locked = []) {
+  if (!Number.isInteger(attempt) || attempt < 1 || attempt > 2) return null;
+  const batch = locked.includes('batch') ? options.batch : Math.max(32, Math.min(options.batch ?? 512, 256 / attempt));
+  const ubatch = locked.includes('ubatch') ? options.ubatch : Math.max(32, Math.min(options.ubatch ?? 128, 64 / attempt));
+  // Give the backend's fitter the smaller workspace before using a dense-KV
+  // upper bound to evict model layers. Hybrid KV can be much smaller in reality.
+  if (attempt === 1 && options.gpuLayers === 'auto'
+      && (batch < (options.batch ?? 512) || ubatch < (options.ubatch ?? 128))) {
+    return { ...options, batch, ubatch };
+  }
   const previous = options.gpuLayers;
   let layers = plan.estimatedLayers;
   if (typeof previous === 'number') layers = layers === null ? Math.floor(previous / 2) : Math.min(layers, Math.floor(previous * .75));
@@ -60,7 +69,7 @@ export function gpuRetryOptions(options, plan, attempt) {
   if (layers === null && plan.blockCount) layers = Math.floor(plan.blockCount / (attempt + 1));
   if (layers === null) return null;
   if (previous === 0) return null;
-  return { ...options, gpuLayers: Math.max(0, layers), batch: Math.max(32, Math.min(options.batch ?? 512, 256 / attempt)), ubatch: Math.max(32, Math.min(options.ubatch ?? 128, 64 / attempt)) };
+  return { ...options, gpuLayers: Math.max(0, layers), batch, ubatch };
 }
 
 // Keep the actual loading options in the model definition as well as warmup.

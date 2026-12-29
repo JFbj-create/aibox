@@ -44,7 +44,7 @@ export function DoneSoundSetting() {
 /** A desktop notification when Manual mode waits for an approval (#3477). */
 export function ApprovalNotifySetting() {
     const on = useStore(s => s.approvalNotify);
-    return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Notify me when Basalt needs an answer")}
+    return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Notify me when aibox needs an answer")}
         onClick={() => { if (!on) void askNotificationPermission(); setApprovalNotify(!on); }}/>;
 }
 
@@ -68,7 +68,7 @@ export function TraySetting({ shell, save }: { shell: ShellState; save: (patch: 
 /** Start Basalt automatically when logging in (opt-in, off by default). */
 export function AutoStartSetting({ shell, save }: { shell: ShellState | null; save: (patch: { autoStart: boolean }) => Promise<string | null> }) {
     const on = shell?.autoStart === true;
-    return <button className="st-toggle" role="switch" aria-checked={on} disabled={!shell} aria-label={tr("Auto-run Basalt at startup")} onClick={() => void save({ autoStart: !on })}/>;
+    return <button className="st-toggle" role="switch" aria-checked={on} disabled={!shell} aria-label={tr("Auto-run aibox at startup")} onClick={() => void save({ autoStart: !on })}/>;
 }
 
 /** Check installed inference engines once per day on startup and install verified updates in the background. */

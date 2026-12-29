@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 // architecture. Never silently drop context, KV precision, GPU or concurrency.
 const optional = new Set([
   '--prefill', '--spec', '--drafter', '--ple-row-cache', '--adapt-every',
+  '--prefill-cpu-share', '--pool-workers', '--pool-affinity', '--mtp-window', '--ple-inflight', '--adapt-swaps',
   '--resident-budget-gib', '--checkpoint-pool-mib', '--vram-reserve-mib', '--ram-reserve-mib',
   '--conversation-cache-mib', '--conversation-cache-slots', '--conversation-cache-min-free-mib',
   '--conversation-cache-disk-mib', '--conversation-cache-disk-min-tokens', '--conversation-cache-dir',
@@ -50,13 +51,13 @@ export function createBasaltLaunchAdapter(runCommand) {
     signal?.throwIfAborted();
     const root = dirname(dirname(executable));
     const binaryKey = JSON.stringify([identity(executable), identity(join(root, 'data', 'flags.toml')), identity(join(root, 'serve', 'config.py'))]);
-    const key = JSON.stringify([binaryKey, identity(model.path), generatedArgs, extraArgs, strictFlags]);
+    const key = JSON.stringify([binaryKey, identity(model.path), model.architecture, generatedArgs, extraArgs, strictFlags]);
     if (validated.has(key)) return structuredClone(validated.get(key));
     let caps = capabilities.get(binaryKey);
     if (!caps) {
       try {
         let native = await run(executable, ['--list-flags'], signal);
-        let nativeFlags = flagsIn(native.stdout);
+        let nativeFlags = flagsIn([native.stdout, native.stderr].join("\n"));
         if (!native.ok || !['--model', '--gpu-plan', '--help'].every(flag => nativeFlags.has(flag))) {
           native = await run(executable, ['--help'], signal);
           nativeFlags = flagsIn(`${native.stdout}\n${native.stderr}`);
@@ -109,7 +110,7 @@ export function createBasaltLaunchAdapter(runCommand) {
       signal?.throwIfAborted();
       const result = await run(executable, ['--model', model.path, '--gpu-plan', ...nativeWords(), '--help'], signal);
       const output = `${result.stderr ?? ''}\n${result.stdout ?? ''}`;
-      const unknown = /unknown (?:argument|option):?\s+(--[a-z][a-z0-9-]*)\b/i.exec(output);
+      const unknown = /(?:unknown (?:argument|option|flag)|unrecognized (?:arguments?|options?)|unsupported (?:argument|option|flag)):?\s+['"]?(--[a-z][a-z0-9-]*)\b/i.exec(output);
       if (!result.ok && unknown) {
         if (omittedFlags.includes(unknown[1])) throw compatibilityError(`无法排除不兼容参数 ${unknown[1]}。`);
         omit(unknown[1]); continue;
@@ -125,5 +126,38 @@ export function createBasaltLaunchAdapter(runCommand) {
       return answer;
     }
     throw compatibilityError('参数检查超过允许次数。');
+  };
+}
+
+// Optional server defaults change between builds. Probe the selected binary
+// once, before stopping the current model; incomplete help is not a veto.
+export function createServerCapabilities(runCommand) {
+  const cache = new Map();
+  return async (engine, executable, signal) => {
+    if (!executable || !['llama.cpp', 'koboldcpp'].includes(engine)) return null;
+    signal?.throwIfAborted();
+    const key = JSON.stringify([engine, identity(executable)]);
+    if (cache.has(key)) return cache.get(key);
+    let result;
+    try {
+      result = await runCommand(executable, ['--help'], { cwd: dirname(executable), windowsHide: true, signal,
+        timeout: 8000, maxBuffer: 4 * 1024 ** 2 });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (typeof error.code !== 'number') return null;
+      result = error;
+    }
+    signal?.throwIfAborted();
+    const help = [result.stdout, result.stderr].join('\n');
+    const flags = flagsIn(help);
+    if (!['--model', '--host', '--port', engine === 'llama.cpp' ? '--ctx-size' : '--contextsize'].every(f => flags.has(f))) return null;
+    const caps = Object.freeze({
+      fit: flags.has('--fit'), target: flags.has('--fit-target'), metrics: flags.has('--metrics'),
+      contbatch: flags.has('--contbatch'), parallelRequests: flags.has('--parallelrequests'),
+      parallelCount: /--parallelrequests[= ]+\[?(?:[A-Z_]{1,40}|<\w+>)(?:\]|\s|$)/.test(help),
+    });
+    if (cache.size >= 16) cache.delete(cache.keys().next().value);
+    cache.set(key, caps);
+    return caps;
   };
 }

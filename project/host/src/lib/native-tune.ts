@@ -97,6 +97,6 @@ export function tuneStartBlock(input: { busy: boolean; otherRunning: boolean; st
 }
 export const TUNE_BLOCK_TEXT: Record<'other' | 'loading' | 'unreadable', string> = {
   other: 'Finish the current operation first.',
-  loading: 'Basalt is still checking this model for saved tunings. Start tuning works as soon as that is done.',
-  unreadable: 'Basalt could not read the tuning details for this model, so tuning cannot start. Close this window and open it again.',
+  loading: 'aibox is still checking this model for saved tunings. Start tuning works as soon as that is done.',
+  unreadable: 'aibox could not read the tuning details for this model, so tuning cannot start. Close this window and open it again.',
 };

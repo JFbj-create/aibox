@@ -1,10 +1,10 @@
-/** Validate native memory budgets before loading; optionally plan explicit Qwen KV streaming. */
+/** Prefer native GPU placement. Validate both tiers before committing host memory. */
 import { setTimeout as delay } from 'node:timers/promises';
 import { smallerKvFloor } from './basalt-memory.mjs';
 const MiB = 1024 ** 2, GiB = 1024 ** 3;
 const count = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 
-/** Exit status 0 only means that planning ran; memory.verdict decides whether it can start. */
+/** Describe an estimate that the engine may still satisfy with elastic or hybrid placement. */
 export function nativeMemoryFailure(memory) {
   if (memory?.verdict !== 'no') return null;
   const cards = memory.cards ?? [];
@@ -57,12 +57,15 @@ export function hostExpertBudget(memory, requestedGiB = 14) {
 
 export async function planBasaltKvPlacement({ model, options, executable, port, runCommand, buildArgs, signal }) {
   const values = { ...(model.autotune?.[options.engine ?? model.engine ?? 'basalt']?.values ?? {}), ...(options.values ?? {}) };
-  const context = Number(options.context ?? model.max_context ?? 131072), kv = options.kv ?? values.kv ?? model.kv ?? 'nvfp4';
+  const context = Number(options.context ?? model.max_context ?? 131072), kv = options.values?.kv ?? options.kv ?? values.kv ?? model.kv ?? 'nvfp4';
   const gpu = String(model.gpu ?? '0');
   const qwenPlacement = model.architecture === 'qwen4exp';
   const unchanged = reason => ({ mode: qwenPlacement ? 'elastic' : 'native', reason });
+  // Only native QSA exposes this residency contract. Never persist a hardware decision.
+  const adaptive = qwenPlacement && options.engine === 'basalt' && context >= 262144
+    && !options.kvPlacementMode;
   // Explicit placement and benchmark candidates must retain the settings the user selected.
-  if (options.persist === false || Number(values.kv_resident ?? model.kv_resident) > 0
+  if ((!adaptive && options.persist === false) || Number(values.kv_resident ?? model.kv_resident) > 0
       || !['nvfp4', 'int8', 'fp16', 'fp8'].includes(kv) || !/^\d+$/.test(gpu)
       || /--(?:kv-resident|kv-disk|kv-pool|vram-elastic|gpu-mode|mmap-experts)\b/.test(model.extra_args ?? '')) return null;
   let launchValues = {}, floorRepaired = false, confirmedFailure = null;
@@ -76,8 +79,8 @@ export async function planBasaltKvPlacement({ model, options, executable, port, 
       result = await runCommand(executable, [...args, '--gpu-plan'], { windowsHide: true, timeout: 30000, maxBuffer: 2 * MiB, signal });
     } catch (error) {
       signal?.throwIfAborted();
-      // Some engine versions return nonzero while still providing the complete
-      // memory plan. Do not discard the diagnostic and blindly spawn weights.
+      // Some engine versions return nonzero while still providing a complete
+      // estimate. Keep it for diagnostics and bounded KV-floor recovery.
       if (typeof error?.code !== 'number' || !error.stdout) throw error;
       result = error;
     }
@@ -101,9 +104,10 @@ export async function planBasaltKvPlacement({ model, options, executable, port, 
     if (failure && !failure.weightsExceedTotal && floor !== null && !options.kvFloorRetried) {
       launchValues.kv_pool = floor; floorRepaired = true;
       const checked = await query(null);
-      if (!checked) throw failure;
-      baseline = checked; failure = nativeMemoryFailure(checked);
-      confirmedFailure = failure;
+      if (checked) {
+        baseline = checked; failure = nativeMemoryFailure(checked);
+        confirmedFailure = failure;
+      }
       notes.push(`加载前已按引擎容量将共享 KV 启动保底调整为 ${floor} 词元；上下文、缓存精度和预填充批量保持不变。`);
     }
     // A terminated GPU process can release allocations slightly later than its
@@ -123,37 +127,74 @@ export async function planBasaltKvPlacement({ model, options, executable, port, 
       }
     }
     if (failure && floorRepaired) failure.kvFloorRetried = true;
-    if (failure && (failure.weightsExceedTotal || !qwenPlacement || options.kvPlacementMode !== 'streaming')) throw failure;
-    if (!qwenPlacement) return answer(unchanged('已检查模型的实际内存与显存规划，使用此架构的原生缓存方案。'));
+    if (failure) notes.push('引擎的显存规划按完整上下文估算为紧张；仍将按所选上下文、缓存精度和视觉设置启动，由引擎实际分配并判断能否运行。');
+    if (!qwenPlacement) return answer(unchanged(failure ? '显存规划仅作提示，继续尝试引擎原生的弹性与混合缓存。' : '已检查模型的内存与显存规划，使用此架构的原生缓存方案。'));
     if (!needsHostKv(baseline)) return answer(unchanged('所选上下文可驻留显存；空闲对话按压力迁移到内存。'));
-    // context is a ceiling, not the currently allocated token count. Reserving
-    // host backing for that ceiling forces every prefill onto the streaming
-    // path, even for tiny prompts, and can evict the expert working set.
-    // Keep native elastic growth + idle-session parking as the automatic path.
-    // An explicitly requested streaming benchmark may still exercise it.
-    if (options.kvPlacementMode !== 'streaming') return answer(unchanged('优先使用弹性显存 KV；空闲对话按实际压力迁移到内存，不按最大上下文提前启用流式缓存。'));
+    // Require the engine's own per-precision capacity, not a launcher estimate.
+    // A working set which fits at startup may still run out of expert slots later.
+    const capacity = baseline.largest_context?.[kv];
+    const longRecovery = adaptive && count(capacity?.fits) !== null && capacity.fits < context
+      && count(baseline.host?.available) !== null && baseline.experts?.total > 0;
+    if (!longRecovery && options.kvPlacementMode !== 'streaming') return answer(unchanged('使用引擎原生缓存调度；活跃 KV 容量按实际指标报告，分层方案仅在明确选择或调优验证后启用。'));
+    // The automatic drafter may select DFlash2 whose late head allocation
+    // can starve graph capture after planning. Prefer a compact native MTP
+    // head only under pressure, never rewrite an explicit drafting mode.
+    const useMtp = longRecovery && (values.drafting ?? values.q4_mtp ?? model.drafter ?? 'auto') === 'auto'
+      && model.drafting_default !== false && Number(values.spec ?? model.spec ?? 8) >= 2
+      && model.draftModes?.includes('mtp') && model.draftModes?.includes('dflash2')
+      && !/--(?:drafter|spec)\b/.test(model.extra_args ?? '');
+    // Dynamic native paging leaves the full cache available to the prompt path.
+    // A static full-window plan does not price its reclaimable host pages.
+    if (longRecovery && options.nativePaging) return answer({
+      mode: 'elastic', verifyPaging: true, ...(useMtp ? { autoDrafter: 'mtp' } : {}),
+      reason: '优先显存，按实际对话长度分配，内存只承接溢出页。'
+    });
     const requested = Math.max(1, Math.min(6, Number(options.parallel ?? model.max_running) || 1));
-    const ramReserveMiB = Math.max(2560, Number(values.ram_reserve_mib ?? model.ram_reserve_mib) || 0);
+    // This planner already adds 2 GiB of post-plan RAM plus its file cache.
+    // Don't reserve that 2 GiB twice, displacing hot experts onto disk.
+    const ramReserveMiB = Math.max(longRecovery ? 512 : 2560, Number(values.ram_reserve_mib ?? model.ram_reserve_mib) || 0);
     const requestedBudget = values.resident_budget_gib ?? model.resident_budget_gib ?? 14;
     for (let activeSlots = requested; activeSlots >= 1; activeSlots--) {
-      // Larger resident windows avoid transfers where they fit. The native engine enforces its format/window minimum.
-      for (const resident of [...new Set([65536, 32768, 20480].filter(n => n < context))]) {
-        const placement = { mode: 'streaming', resident, activeSlots, ramReserveMiB, residentBudgetGiB: .25 };
-        const memory = await query(placement);
+      // Under severe pressure probe the balanced window first. A larger one
+      // only increases device use; a smaller one can still rescue the slot.
+      const windows = longRecovery && capacity.starts < context / 2 ? [32768, 20480] : [65536, 32768, 20480];
+      for (const resident of windows.filter(n => n < context)) {
+        const placement = { mode: 'streaming', ...(useMtp ? { autoDrafter: 'mtp' } : {}), resident, activeSlots, ramReserveMiB, residentBudgetGiB: .25 };
+        let memory;
+        try { memory = await query(placement); }
+        catch (error) {
+          if (!longRecovery || signal?.aborted || error?.code !== 'BASALT_PREFLIGHT_FAILED') throw error;
+          continue;
+        }
         if (!memory || !['fits', 'ram'].includes(memory.verdict)) continue;
         const budget = hostExpertBudget(memory, requestedBudget);
         if (budget === null) continue;
-        return answer({ ...placement, residentBudgetGiB: budget, requestedSlots: requested,
-          hostKvMiB: Math.ceil(memory.host.pinned / MiB),
+        // The expert budget affects host mappings and GPU bookkeeping too. Check
+        // the actual budget being launched, not just the small discovery budget.
+        const selected = { ...placement, residentBudgetGiB: budget };
+        let checked;
+        try { checked = await query(selected); }
+        catch (error) {
+          if (!longRecovery || signal?.aborted || error?.code !== 'BASALT_PREFLIGHT_FAILED') throw error;
+          continue;
+        }
+        if (!checked || !['fits', 'ram'].includes(checked.verdict)) continue;
+        if (longRecovery && (!(checked.host?.pinned > 0) || !(checked.largest_context?.[kv]?.starts >= context))) continue;
+        const checkedBudget = hostExpertBudget(checked, budget);
+        if (checkedBudget === null || checkedBudget < budget) continue;
+        return answer({ ...selected, requestedSlots: requested, ...(longRecovery ? { longRecovery: true } : {}),
+          hostKvMiB: Math.ceil(checked.host.pinned / MiB),
           reason: `KV 使用 GPU 与内存分层；${activeSlots} 个计算槽位，额外请求自动排队。` });
       }
     }
-    if (failure) throw failure;
-    return unchanged('当前内存不足以安全启用活跃 KV 流式缓存；保留弹性显存与空闲缓存迁移。');
+    return answer(unchanged(failure
+      ? '显存估算不足以确认流式放置；继续尝试引擎原生的弹性显存 KV 与内存回退。'
+      : '当前内存不足以安全启用活跃 KV 流式缓存；保留弹性显存与空闲缓存迁移。'));
   } catch (error) {
-    if (signal?.aborted || ['BASALT_MEMORY_INSUFFICIENT', 'BASALT_PREFLIGHT_FAILED'].includes(error?.code)) throw error;
-    if (confirmedFailure) throw confirmedFailure;
-    if (floorRepaired) throw Object.assign(new Error('共享 KV 启动保底已重新规划，但容量复查未完成；请重试加载。'), { code: 'BASALT_PREFLIGHT_FAILED' });
-    return unchanged('内存规划暂不可用，保留当前缓存方案。');
+    if (signal?.aborted || error?.code === 'BASALT_PREFLIGHT_FAILED') throw error;
+    if (floorRepaired) notes.push('共享 KV 启动保底已按引擎建议调整；复查暂不可用，继续由实际加载验证。');
+    return answer(unchanged(confirmedFailure
+      ? '显存规划后续检查暂不可用；仍交由引擎尝试原生弹性与混合缓存。'
+      : '内存规划暂不可用，保留当前缓存方案。'));
   }
 }

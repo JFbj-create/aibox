@@ -650,6 +650,7 @@ private:
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
+    bool cache_shrink_side(const KvSide& sd, int64_t keep, std::string& e);
     /// `keep_free`: device bytes that stay free beside `bytes` above the reserve (a KV grow's headroom for window graphs).
     /// `cut`: where the cache is cut when this reading of the free memory lacks `bytes`, as the caller planned it from its
     /// own reading (the KV floor's cut, pool_floor_cut); -1: at the bytes this reading lacks.
@@ -678,6 +679,7 @@ private:
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
     int64_t pool_headroom() const { return (int64_t) pool_graph_headroom(!bslot_ss.empty(), !turns); }   ///< device memory a pool keeps free for window graphs
+    int64_t pool_runtime_headroom() const;
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }

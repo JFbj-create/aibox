@@ -210,7 +210,7 @@ Flow Runtime::dispatch() {
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
         if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
-        // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
+        // idle: once no line has come for thirty seconds, what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = try_next_line(line), parking = true;
@@ -219,7 +219,7 @@ Flow Runtime::dispatch() {
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
+            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 30000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {

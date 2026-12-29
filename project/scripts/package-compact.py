@@ -1,4 +1,4 @@
-"""Build one <=900 MB EXE, with a pinned appended ZIP of compressed resources."""
+"""Build one <1 GB EXE, with a pinned appended ZIP of compressed resources."""
 import argparse, hashlib, json, pathlib, struct, zipfile
 parser=argparse.ArgumentParser()
 parser.add_argument('--stub',required=True)
@@ -52,9 +52,9 @@ with zipfile.ZipFile(payload,'w',compression=zipfile.ZIP_STORED,allowZip64=False
     archive.write(args.core,'core-setup.exe')
     for name in sorted(names):archive.write(root/name,name)
 expected=pathlib.Path(args.stub).stat().st_size+payload.stat().st_size+8+hashlib.sha256().digest_size+len(b'BASALT044COMPACT')
-if expected>900_000_000:
+if expected>990_000_000:
     payload.unlink()
-    raise SystemExit(f'Build rejected: {expected:,} bytes exceeds the 900,000,000-byte limit.')
+    raise SystemExit(f'Build rejected: {expected:,} bytes exceeds the 990,000,000-byte limit.')
 digest=hashlib.sha256()
 temporary=target.with_suffix(target.suffix+'.tmp')
 with temporary.open('wb') as output:
@@ -65,7 +65,7 @@ with temporary.open('wb') as output:
         for data in iter(lambda:source.read(4*1024*1024),b''):
             output.write(data);digest.update(data)
     output.write(struct.pack('<Q',offset));output.write(digest.digest());output.write(b'BASALT044COMPACT')
-assert temporary.stat().st_size==expected and expected<=900_000_000
+assert temporary.stat().st_size==expected and expected<=990_000_000
 temporary.replace(target)
 payload.unlink()
-print(f'Built single EXE: {target.stat().st_size:,} bytes; limit 900,000,000 bytes.',flush=True)
+print(f'Built single EXE: {target.stat().st_size:,} bytes; limit 990,000,000 bytes.',flush=True)

@@ -301,6 +301,45 @@ int main() {
         if (!r.map(4 * kGrid, err) || created != floor + add || released != add || !all(r.array(0), 4 * b1, 0) ||
             (check_free_vram && !near(free_beside(), held))) return fail("a page taken again is zero", err);
     }
+    if (const auto hg = basalt::core::vmm::host_granularity(); hg && basalt::core::vmm::granularity() % hg == 0) {
+        basalt::core::KvArena tiered;
+        const uint64_t gran = basalt::core::vmm::granularity();
+        if (!tiered.open({gran}, 16, 256, err)) return fail("open tiered arena", err);
+        tiered.set_extent_cells(256);
+        if (!tiered.map(256, err) || cudaMemset(tiered.array(0), 0x5a, gran) != cudaSuccess)
+            return fail("write tiered GPU prefix", err);
+        uint64_t gpu_budget = gran;
+        if (!tiered.map_tiered(1024, err, gpu_budget, 1ull << 30) || tiered.host_bytes() != 2 * gran || gpu_budget != 0)
+            return fail("GPU budget then host pages", err);
+        if (!all(tiered.array(0), gran, 0x5a) || !all(tiered.array(0) + gran, 3 * gran, 0))
+            return fail("tiered contents", err);
+        if (tiered.unmap_bytes(512) != 0) return fail("host tail is not reclaimable VRAM");
+        if (!tiered.unmap(256, err) || tiered.host_bytes() != 0 || tiered.mapped_bytes() != gran)
+            return fail("tiered unmap", err);
+        basalt::core::KvArena indexed;
+        if (!indexed.open({gran, gran}, 8, 256, err)) return fail("open indexed tiered arena", err);
+        indexed.set_device_only(1);
+        uint64_t index_budget = gran * 2;
+        if (indexed.device_growth(512) != gran * 2 || !indexed.map_tiered(512, err, index_budget, 1ull << 30) ||
+            indexed.host_bytes() != gran * 2 || index_budget != 0)
+            return fail("indexer gets GPU budget before larger KV arrays", err);
+        if (!all(indexed.array(0), gran * 2, 0) || !all(indexed.array(1), gran * 2, 0))
+            return fail("indexer and host KV contents", err);
+    }
+    if (const auto hg = basalt::core::vmm::host_granularity(); hg && basalt::core::vmm::granularity() % hg == 0) {
+        basalt::core::KvArena movable;
+        const uint64_t gran = basalt::core::vmm::granularity();
+        if (!movable.open({gran, gran}, 4, 256, err)) return fail("open movable arena", err);
+        movable.set_device_only(1);
+        if (!movable.map(512, err) || cudaMemset(movable.array(0), 0x45, gran * 2) != cudaSuccess ||
+            cudaMemset(movable.array(1), 0x67, gran * 2) != cudaSuccess) return fail("write movable arena", err);
+        uint8_t* const address = movable.array(0);
+        if (movable.demote(gran * 4, 1ull << 30, err) != gran * 2 || movable.host_bytes() != gran * 2 ||
+            movable.device_growth(512) != 0 || movable.array(0) != address ||
+            !all(movable.array(0), gran * 2, 0x45) || !all(movable.array(1), gran * 2, 0x67))
+            return fail("only live KV moves; the indexer table stays on GPU", err);
+        if (!movable.unmap(0, err) || movable.host_bytes() != 0) return fail("unmap demoted arena", err);
+    }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid, segments of a borrowed range, a floor's pages kept");
     return 0;

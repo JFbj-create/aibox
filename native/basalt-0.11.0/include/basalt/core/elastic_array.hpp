@@ -30,6 +30,15 @@ public:
     /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
+    /// Extends the same range with RAM pages, without moving its existing GPU pages. No allocation beyond live RAM.
+    bool ensure_host(uint64_t bytes, uint64_t keep_free, std::string& err);
+    uint64_t host_bytes() const;
+    uint64_t device_reclaimable(uint64_t bytes = 0) const;
+    /// Promotes whole RAM extents into at most `budget` bytes of GPU backing; addresses and contents stay fixed.
+    uint64_t promote(uint64_t budget, std::string& err);
+    /// Moves whole device extents toward `budget` bytes at an idle boundary, preserving addresses and every byte.
+    /// The last indivisible extent may exceed the target; the returned byte count is authoritative.
+    uint64_t demote(uint64_t budget, uint64_t host_reserve, std::string& err);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain

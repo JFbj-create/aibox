@@ -245,6 +245,16 @@ int64_t ExpertCache::mapped_bytes() const {
     return mapped_segs_ > 0 ? layout_.off[(size_t) mapped_segs_ - 1] + layout_.size[(size_t) mapped_segs_ - 1] : 0;
 }
 
+int64_t ExpertCache::grow_boundary(int64_t bytes) const {
+    if (bytes <= 0) return 0;
+    if (segs_.empty()) return full_bytes();
+    for (size_t i = 0; i < layout_.off.size(); ++i) {
+        const int64_t end = layout_.off[i] + layout_.size[i];
+        if (end >= bytes) return end;
+    }
+    return full_bytes();
+}
+
 int64_t ExpertCache::slots_within(int64_t bytes) const {
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;

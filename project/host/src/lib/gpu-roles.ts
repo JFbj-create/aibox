@@ -287,7 +287,7 @@ export function noteText(code: string | null, cards: RoleCard[]): string {
 /** The one plain line above the cards. */
 export function sentence(cards: RoleCard[] | null | undefined, vendor?: string | null, opts?: RecommendOpts): string {
   const cs = rows(cards, vendor), rec = recommend(cards, vendor, opts);
-  if (rec.main === null) return 'No graphics card that Basalt can use was found.';
+  if (rec.main === null) return 'No graphics card that aibox can use was found.';
   const byi = new Map(cs.map(c => [c.index, c]));
   const m = byi.get(rec.main)!;
   if (cs.length === 1) return `Basalt will use your ${shortName(m)}.`;
@@ -304,7 +304,7 @@ export function sentence(cards: RoleCard[] | null | undefined, vendor?: string |
   }
   for (const i of byNumber(rec.roles)) if (rec.roles[i] === 'off') {
     const code = rec.reasons[i], c = byi.get(i)!;
-    s += ` ${shortName(c)} starts Off: ${code === 'cannot_run' ? 'Basalt cannot run it.' : code === 'igpu' ? 'built-in graphics.' : code === 'separate' ? 'not paired with unified memory.' : `${OFF_AT_OR_BELOW_GB} GB or less.`}`;
+    s += ` ${shortName(c)} starts Off: ${code === 'cannot_run' ? 'aibox cannot run it.' : code === 'igpu' ? 'built-in graphics.' : code === 'separate' ? 'not paired with unified memory.' : `${OFF_AT_OR_BELOW_GB} GB or less.`}`;
   }
   return s;
 }

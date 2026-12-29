@@ -7,6 +7,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -564,6 +565,101 @@ bool FileExpertSource::plan_cache_complement(
     }
     complement_ready_ = true;
     return true;
+}
+
+uint64_t FileExpertSource::active_resident_bytes() const {
+    return complement_allocation_.data() ? complement_allocation_.bytes() : complement_bytes_;
+}
+
+uint64_t FileExpertSource::unpin_ram_tail(uint64_t wanted) {
+    if (!wanted || !complement_ready_ || complement_allocation_.allocation_pinned() || complement_shared_.valid() ||
+        !staged_.empty() || exchange_live() || unpinned_ || !complement_pin_limit_) return 0;
+    const uint64_t before = complement_pin_limit_;
+    while (before - complement_pin_limit_ < wanted) {
+        if (complement_slice_at_.empty()) {
+            if (cudaHostUnregister(complement_arena_) != cudaSuccess) { (void) cudaGetLastError(); break; }
+            complement_pin_limit_ = 0;
+            break;
+        }
+        const uint64_t at = complement_slice_at_.back();
+        if (cudaHostUnregister((uint8_t*) complement_arena_ + at) != cudaSuccess) { (void) cudaGetLastError(); break; }
+        complement_pin_limit_ = at;
+        complement_slice_at_.pop_back();
+        complement_slice_dev_.pop_back();
+        if (complement_pin_limit_ == 0) break;
+    }
+    complement_partial_ = true;
+    if (!complement_pin_limit_) { complement_pinned_ = false; complement_device_ = nullptr; }
+    const uint64_t freed = before - complement_pin_limit_;
+    if (freed) basalt::log::info("basalt memory", "expert RAM GPU registration released %llu MiB; all expert bytes retained in RAM",
+                                (unsigned long long) (freed >> 20));
+    return freed;
+}
+
+uint64_t FileExpertSource::reclaimable_ram_bytes() const {
+    if (!complement_ready_ || !complement_allocation_.data() || complement_shared_.valid() ||
+        !homes_pending_.empty() || !staged_.empty() || exchange_live() ||
+        unpinned_) return 0;
+    return complement_allocation_.bytes();
+}
+
+uint64_t FileExpertSource::release_ram_tail(uint64_t wanted) {
+    if (!wanted || !reclaimable_ram_bytes()) return 0;
+    const uint64_t before = complement_allocation_.bytes();
+    if (before == 0) return 0;
+    uint64_t keep = wanted >= before ? 0 : (before - wanted) / vmm::host_piece_bytes * vmm::host_piece_bytes;
+    if (!complement_allocation_.allocation_pinned()) {
+        // Registered slices may cross the requested cut. Drop whole registrations before discarding their RAM.
+        while (!complement_slice_at_.empty()) {
+            const size_t last = complement_slice_at_.size() - 1;
+            const uint64_t at = complement_slice_at_[last];
+            const uint64_t end = complement_pin_limit_;
+            if (end <= keep) break;
+            if (cudaHostUnregister((uint8_t*) complement_arena_ + at) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+            // The kept prefix of this registration remains valid CPU memory after unregistering the whole slice.
+            complement_pin_limit_ = at;
+            complement_slice_at_.pop_back();
+            complement_slice_dev_.pop_back();
+        }
+        if (complement_slice_at_.empty() && complement_pin_limit_ > keep) {
+            if (cudaHostUnregister(complement_arena_) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+            complement_pin_limit_ = 0;
+        }
+        if (complement_pin_limit_ == 0) { complement_pinned_ = false; complement_device_ = nullptr; }
+        if (complement_locked_ > 0 && complement_lock_off_ + complement_locked_ > keep) {
+            const uint64_t from = std::max(keep, complement_lock_off_);
+            basalt::platform::unlock_resident((uint8_t*) complement_arena_ + from,
+                                              complement_lock_off_ + complement_locked_ - from);
+            complement_locked_ = from - complement_lock_off_;
+        }
+    }
+    // No live offset may straddle the first released piece. Dropped experts still have their immutable file copy.
+    auto next = complement_offsets_;
+    for (int64_t layer = 0; layer < n_layers_; ++layer)
+        for (int64_t expert = 0; expert < n_expert_; ++expert) {
+            const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+            const uint64_t off = next[i];
+            if (off == kNoComplement || off >= complement_bytes_) continue;
+            if (off >= keep || blob_bytes_at(layer, expert) > keep - off) next[i] = kNoComplement;
+        }
+    const uint64_t gone = complement_allocation_.trim(keep);
+    if (!gone) return 0;
+    const uint64_t actual = complement_allocation_.bytes();
+    // A driver may refuse a later unmap. Keep the conservative dropped set; all retained expert bytes remain mapped.
+    complement_offsets_ = std::move(next);
+    spare_free_.erase(std::remove_if(spare_free_.begin(), spare_free_.end(), [actual, this](const auto& place) {
+        return place.first < complement_bytes_ && (place.first >= actual || place.second > actual - place.first);
+    }), spare_free_.end());
+    for (auto it = spare_cap_.begin(); it != spare_cap_.end();) {
+        if (it->first < complement_bytes_ && (it->first >= actual || it->second > actual - it->first)) it = spare_cap_.erase(it);
+        else ++it;
+    }
+    complement_pin_limit_ = std::min(complement_pin_limit_, actual);
+    complement_partial_ = true;
+    complement_lent_slots_ = complement_backed_top_ = 0;
+    basalt::log::info("basalt memory", "RAM expert cache released %llu MiB for active KV; %llu MiB kept, missing experts use the model file",
+                      (unsigned long long) (gone >> 20), (unsigned long long) (actual >> 20));
+    return gone;
 }
 
 void FileExpertSource::pin_landed_complement() {

@@ -36,6 +36,9 @@ bool supported();
 uint64_t granularity();
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
+/// Backs an existing aligned range with system RAM, accessible by the current GPU through device APIs.
+/// CPU access is not granted: the range may also contain device pages. The handle is released by unmap.
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* oom = nullptr);
 /// Whether GPU `dev` can be given access to host VMM memory.
 bool host_mappable(int dev);
 /// CUDA-pinned system memory accessible to the CPU, the current GPU, and (when `all_devices` is true) every other GPU
@@ -43,6 +46,10 @@ bool host_mappable(int dev);
 /// Returns the padded mapping size for free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true);
 void free_host(uint8_t* ptr, uint64_t mapped);
+void free_host(uint8_t* ptr, uint64_t mapped, uint64_t reserved);
+/// Releases whole backing pieces from the tail, leaving the address range reserved. Returns the backed prefix.
+uint64_t trim_host(uint8_t* ptr, uint64_t mapped, uint64_t keep);
+inline constexpr uint64_t host_piece_bytes = 2ull << 30;
 /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
 /// default); null on failure.
 uint8_t* reserve(uint64_t bytes, uint64_t align = 0);

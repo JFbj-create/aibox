@@ -388,6 +388,62 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         if (given > 0)
             basalt::log::info("basalt serve", "image encoder: %lld spare KV cells given back for the encode", (long long) given);
     }
+    if (k > p.cache->slots() && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
+        // The encoder borrows this workspace only until images_done; decode graph headroom need not stay unused.
+        const uint64_t gran = std::max<uint64_t>(1, basalt::core::vmm::granularity());
+        const uint64_t want = (uint64_t) p.cache->grow_boundary((int64_t) need);
+        const auto grow = [&] {
+            const int64_t room_now = std::max<int64_t>(0,
+                read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20));
+            const int64_t limit = std::min<int64_t>((int64_t) want, p.cache->mapped_bytes() + room_now);
+            std::string why;
+            if (!p.cache->grow(limit, why) && !why.empty())
+                basalt::log::warn("basalt serve", "image encoder cache growth: %s", why.c_str());
+        };
+        grow();
+        if ((uint64_t) p.cache->mapped_bytes() < want && stages.empty() && !o.reproducible && o.kv_resident == 0 &&
+            basalt::core::vmm::host_granularity() > 0) {
+            // Move live K/V only at this drained boundary. Indexer tables and the conversation stay intact.
+            uint64_t moved = 0;
+            const int64_t free = read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20);
+            const uint64_t reserve_shortfall = (uint64_t) std::max<int64_t>(0, -free);
+            const uint64_t budget = want - p.cache->mapped_bytes() + reserve_shortfall + gran;
+            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, o.ram_reserve_mib) << 20;
+            std::vector<basalt::core::SessionState*> sessions = {&ss};
+            if (!bslot_ss.empty()) for (const auto& slot : bslot_ss[0])
+                if (slot.get() != &ss) sessions.push_back(slot.get());
+            for (int attempt = 0; attempt < 3 && moved < budget; ++attempt) {
+                for (auto* state : sessions) {
+                    std::string why;
+                    moved += basalt::core::session_kv_demote(*state, budget - moved, reserve, why);
+                    if (!why.empty()) { e = why; return false; }
+                    if (moved >= budget) break;
+                }
+                if (moved >= budget || attempt == 2 || srcp != &src) break;
+                // Host KV and registered expert RAM share the driver's mapping allowance.
+                const uint64_t shortage = budget - moved + (64ull << 20);
+                if (!src.unpin_ram_tail(shortage) && !src.release_ram_tail(shortage)) break;
+                relend();
+            }
+            if (moved > 0) {
+                basalt::log::info("basalt serve", "image encoder: %llu MiB of live KV moved to RAM without discarding tokens",
+                                  (unsigned long long) (moved >> 20));
+                grow();
+                kv_ceiling_note();
+            }
+        }
+        if ((uint64_t) p.cache->mapped_bytes() < want) {
+            // The reserve also pays for transient workspaces. The encoder returns this growth before prompt/decode resumes.
+            const int64_t transient_reserve = (int64_t) std::min(o.vram_reserve_mib, 64) << 20;
+            const int64_t transient_room = std::max<int64_t>(0, read_kv_vram_room(0, transient_reserve));
+            const int64_t limit = std::min<int64_t>((int64_t) want, p.cache->mapped_bytes() + transient_room);
+            std::string why;
+            if (!p.cache->grow(limit, why) && !why.empty())
+                basalt::log::warn("basalt serve", "image encoder transient workspace: %s", why.c_str());
+        }
+        k = serve_loans::cache_slots_for(*p.cache, need);
+        room = lendable(false);
+    }
     const int64_t usable = file_refill ? lendable(true) : room;
     if (k <= 0 || k > usable) {
         e = image_lend_refusal(k, usable, need, p.cache->slots(), p.cache->bytes());
@@ -452,13 +508,35 @@ void Engine::vis_detach() {
 }
 
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
-    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+    const int64_t cache_before = !tp.active && !pf_parts.empty() ? pf_parts[0].cache->mapped_bytes() : 0;
+    const auto return_workspace = [&] {
+        if (cache_before <= 0 || pf_parts[0].cache->mapped_bytes() <= cache_before) return true;
+        vis_detach();
+        auto& cache = *pf_parts[0].cache;
+        std::string why;
+        if (!cache.shrink(cache_before, why)) {
+            e = "image encoder workspace return: " + why;
+            return false;
+        }
+        const auto& part = pf_parts[0];
+        for (size_t i = (size_t) (part.lb * g.n_expert), end = std::min(host_res.size(), (size_t) (part.le * g.n_expert));
+             i < end; ++i)
+            if (host_res[i] >= cache.slots()) host_res[i] = basalt::core::kNotResident;
+        relend();
+        res_upload();
+        return true;
+    };
+    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) {
+        (void) return_workspace();
+        return false;
+    }
     const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
+        (void) return_workspace();
         return false;
     }
-    return true;
+    return return_workspace();
 }
 
 // ---- the session's side

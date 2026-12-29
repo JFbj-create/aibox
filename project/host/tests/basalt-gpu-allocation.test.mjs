@@ -20,6 +20,19 @@ test('allocation uses live free VRAM and KV cost, preserving requested context a
   assert.equal(gpuAllocationPlan(model,options,[{freeMiB:128}],metadata).estimatedLayers,0);
   assert.equal(gpuRetryOptions({...options,batch:512},busy,1).context,8192);
 });
+
+test('only a second real OOM may use estimated layer placement, and manual workspace stays exact',()=>{
+  const options={gpuLayers:'auto',context:1048576,batch:512,ubatch:128,cacheK:'q8_0',cacheV:'q8_0'};
+  const plan={estimatedLayers:0,blockCount:32};
+  const first=gpuRetryOptions(options,plan,1);
+  assert.equal(first.gpuLayers,'auto');assert.equal(first.context,1048576);
+  assert.equal(first.cacheK,'q8_0');assert.equal(first.cacheV,'q8_0');
+  assert.equal(gpuRetryOptions(first,plan,2).gpuLayers,0);
+  const manual=gpuRetryOptions(options,{...plan,estimatedLayers:8},1,['batch','ubatch']);
+  assert.equal(manual.batch,512);assert.equal(manual.ubatch,128);
+  assert.equal(gpuRetryOptions(options,plan,0),null);
+  assert.equal(gpuRetryOptions(options,plan,3),null);
+});
 test('live NVIDIA readings match UUID, malformed or missing free memory stays unknown',async()=>{
   const cards=[{index:1,uuid:'GPU-test',vendor:'nvidia',vramGb:8}];
   const result=await liveGpuMemory(cards,async()=>({stdout:'0, GPU-test, 8192, 768\n'}));assert.equal(result[0].freeMiB,768);
@@ -54,7 +67,7 @@ test('Ollama model definition retains manual allocation after warmup and leaves 
   assert.doesNotMatch(ollamaModelDefinition({path:'C:\\models\\m.gguf'},{context:8192,gpuLayers:'auto'}),/num_gpu/);
 });
 
-async function setup(t,{engine='llama.cpp',manual=false,failure='CUDA error: out of memory',alwaysFail=false,managed=false,parallel=1}={}) {
+async function setup(t,{engine='llama.cpp',manual=false,failure='CUDA error: out of memory',alwaysFail=false,managed=false,parallel=1,trial=false}={}) {
   const directory=mkdtempSync(join(tmpdir(),'basalt-gpu-recovery-')),modelFile=join(directory,'model.gguf'),exe=join(directory,'engine.exe');
   ggufFixture(modelFile,{arch:'llama'});writeFileSync(exe,'fixture');
   const children=[],starts=[],definitions=[],warms=[];let apiId,allocations=0;
@@ -73,15 +86,16 @@ async function setup(t,{engine='llama.cpp',manual=false,failure='CUDA error: out
   await control.refresh();const model=control.importModel(modelFile);
   control.engineManager.save(engine,{executable:exe,...(engine==='ollama'?{mode:managed?'managed':'service'}:{})});
   control.saveModelEngine(model.id,{gpuLayers:manual?12:'auto'});
-  control.operation('load',{model:model.id,engine,vision:'no',context:8192,parallel});
+  control.operation('load',{model:model.id,engine,vision:'no',context:8192,parallel,...(trial?{persist:false}:{})});
   for(let n=0;n<400&&control.state().jobs.at(-1).state==='running';n++)await new Promise(done=>setTimeout(done,10));
   return {control,starts,definitions,warms,model,allocations};
 }
-test('llama allocation failure retries with fewer layers, leaves persisted auto and requested context intact',async t=>{
+test('llama first reduces automatic workspace and keeps native GPU fitting and context intact',async t=>{
   const {control,starts,model}=await setup(t);
   assert.equal(control.state().jobs.at(-1).state,'done',control.state().jobs.at(-1).error);
   assert.equal(starts.length,2);assert.equal(starts[0].args[starts[0].args.indexOf('--n-gpu-layers')+1],'auto');
-  assert.ok(Number(starts[1].args[starts[1].args.indexOf('--n-gpu-layers')+1])>0);
+  assert.equal(starts[1].args[starts[1].args.indexOf('--n-gpu-layers')+1],'auto');
+  assert.ok(Number(starts[1].args[starts[1].args.indexOf('--batch-size')+1])<Number(starts[0].args[starts[0].args.indexOf('--batch-size')+1]));
   assert.equal(control.models().find(m=>m.id===model.id).gpuLayers,'auto');assert.equal(control.state().instances[0].context,8192);
   assert.equal(control.state().instances[0].gpuAllocation.retries,1);
 });
@@ -89,11 +103,17 @@ test('manual GPU allocation and architecture errors never trigger automatic retr
   const manual=await setup(t,{manual:true});assert.equal(manual.starts.length,1);assert.equal(manual.control.state().jobs.at(-1).state,'error');
   const incompatible=await setup(t,{failure:'unsupported model architecture'});assert.equal(incompatible.starts.length,1);assert.equal(incompatible.control.state().jobs.at(-1).state,'error');
 });
-test('Ollama memory recovery persists the resulting layers for later chat requests and tracks actual VRAM',async t=>{
+
+test('nonpersistent benchmark candidates never silently change GPU layers or workspace after OOM',async t=>{
+  const {control,starts}=await setup(t,{trial:true});
+  assert.equal(starts.length,1);assert.equal(control.state().jobs.at(-1).state,'error');
+});
+test('Ollama first preserves native GPU scheduling in warmup and the persisted definition',async t=>{
   const {control,definitions,warms,model}=await setup(t,{engine:'ollama'});
   assert.equal(control.state().jobs.at(-1).state,'done',control.state().jobs.at(-1).error);assert.equal(warms.length,2);
-  assert.ok(!Object.hasOwn(warms[0].options,'num_gpu'));assert.ok(warms[1].options.num_gpu>0);
-  assert.match(definitions[1],new RegExp('PARAMETER num_gpu '+warms[1].options.num_gpu));
+  assert.ok(!Object.hasOwn(warms[0].options,'num_gpu'));assert.ok(!Object.hasOwn(warms[1].options,'num_gpu'));
+  assert.ok(warms[1].options.num_batch<warms[0].options.num_batch);
+  assert.doesNotMatch(definitions[1],/PARAMETER num_gpu/);
   assert.equal(control.models().find(m=>m.id===model.id).gpuLayers,'auto');assert.equal(control.state().instances[0].gpuMemoryBytes,256*1024**2);
 });
 test('managed Ollama applies the selected six-slot cap and a VRAM reserve; recovery stops after two retries',async t=>{

@@ -88,7 +88,7 @@ export function ModelConversion({ open, onClose, model, models, onChanged }: { o
   </>}>
     <div className="model-conversion">
       {error || detectionError ? <ErrorNotice message={error || detectionError}/> : null}
-      {outdatedConverter && !running ? <ErrorNotice message="新版 MTP / PLE 转换功能需要重新打开软件后才能启用。请先退出 Basalt，再重新打开。"/> : null}
+      {outdatedConverter && !running ? <ErrorNotice message="新版 MTP / PLE 转换功能需要重新打开软件后才能启用。请先退出 aibox，再重新打开。"/> : null}
       {job ? <section ref={progressPanel} className="conversion-status" data-state={job.state} aria-label="转换进度">
         <div className="conversion-heading"><span className="conversion-emblem"><Icon name={job.state === 'done' ? 'check' : job.state === 'error' ? 'warning' : 'refresh'} size={21}/></span><div><h3 className="h4">{job.message}</h3><p className="small muted">{job.state === 'running' ? '正在处理' : job.state === 'done' ? '转换完成' : job.state === 'cancelled' ? '转换已取消' : '转换未完成'} · {job.completed} / {job.total} 个模型 · 已用时 {Math.floor(elapsed / 60)} 分 {elapsed % 60} 秒</p></div></div>
         <ol className="conversion-steps" aria-label="转换阶段">{steps.map((step, i) => <li key={step} data-current={job.step === i + 1} data-done={job.step > i + 1 || job.state === 'done'} aria-current={job.step === i + 1 ? 'step' : undefined}><span>{job.step > i + 1 || job.state === 'done' ? <Icon name="check" size={13}/> : i + 1}</span>{step}</li>)}</ol>

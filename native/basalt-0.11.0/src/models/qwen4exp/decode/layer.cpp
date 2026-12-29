@@ -321,6 +321,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         return 0;
                     }
                     ga->set_extent_cells(g_kv_elastic);
+                    if (pooled_rows) ga->set_device_only(stride.size() - 1);
                     grp->arena = ga;
                     grp->mul = grp->layers * per[0];
                     grp->page_bytes = sizes;
@@ -383,6 +384,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             delete a;
             return 0;
         }
+        if (a != nullptr && !pooled_grouped) a->set_device_only(n_own);
         if (share_rope == nullptr) {
             a->set_contents(rope_at, std::move(rope_cos_host));
             a->set_contents(rope_at + 1, std::move(rope_sin_host));

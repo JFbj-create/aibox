@@ -42,7 +42,7 @@ test('one update check visits the client and visible engines, hiding uninstalled
  const result=await control.checkUpdates();
  const visible=control.engineManager.state().engines;
  assert.deepEqual(result.engines.map(e=>e.id).sort(),visible.map(e=>e.id).sort());
- for(const repo of ['JFbj-create/Basalt-',...visible.map(e=>engineDefinition(e.id).repo)])assert.ok(urls.some(url=>url.includes('/repos/'+repo+'/releases')),repo);
+ for(const repo of ['JFbj-create/aibox',...visible.map(e=>engineDefinition(e.id).repo)])assert.ok(urls.some(url=>url.includes('/repos/'+repo+'/releases')),repo);
  assert.equal(result.strata.status,'no-releases');
 });
 test('deleted model files cannot report ready, cannot auto-load and remain removable', async t => {

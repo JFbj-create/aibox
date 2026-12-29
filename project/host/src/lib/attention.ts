@@ -48,15 +48,15 @@ export interface Notice { title: string; body: string }
 
 /** The sentence of the approval notification, in the person's language. */
 export function approvalNotice(tool: string): Notice {
-  return { title: tr('Basalt needs your answer'), body: tr('The assistant wants to use {0}. Open Basalt to approve or deny.', [tool || tr('a tool')]) };
+  return { title: tr('aibox needs your answer'), body: tr('The assistant wants to use {0}. Open aibox to approve or deny.', [tool || tr('a tool')]) };
 }
 
 /** #5617: the agent asked the person a question (ask_user_question): the approval notification's own title, with no body (no new sentence). */
 export function questionNotice(): Notice {
-  return { title: tr('Basalt needs your answer'), body: '' };
+  return { title: tr('aibox needs your answer'), body: '' };
 }
 
-/** The question notification, under the same opt-in as the approval one ("Notify me when Basalt needs an answer") and only when Basalt is not in front. */
+/** The question notification, under the same opt-in as the approval one ("Notify me when aibox needs an answer") and only when Basalt is not in front. */
 export function questionAsked(enabled: boolean, focused = windowInFront()): Promise<boolean> {
   if (!enabled || focused) return Promise.resolve(false);
   return showNotice(questionNotice());

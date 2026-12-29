@@ -7,11 +7,19 @@ const rate = (n, ms) => count(n) !== null && positive(ms) ? n * 1000 / ms : null
 /** Normalize engine facts only. A stream chunk is not a token and TTFT is not prefill time. */
 export function completionTelemetry(packet = {}) {
   const timing = packet.timings ?? {}, usage = packet.usage ?? {};
-  const tokensIn = count(usage.prompt_tokens ?? packet.prompt_eval_count ?? timing.prompt_n);
+  if (!packet.timings && !packet.usage && !packet.prompt_progress && packet.eval_count == null && packet.prompt_eval_count == null && packet.eval_duration == null && packet.prompt_eval_duration == null) return {};
+  const progress = packet.prompt_progress ?? {};
+  const cachedTokens = count(usage.prompt_tokens_details?.cached_tokens ?? timing.cache_n ?? progress.cache);
+  const timedRead = count(timing.prompt_n);
+  const tokensIn = count(usage.prompt_tokens ?? packet.prompt_eval_count ?? progress.total)
+    ?? (timedRead !== null ? timedRead + (cachedTokens ?? 0) : null);
   const tokensOut = count(usage.completion_tokens ?? packet.eval_count ?? timing.predicted_n);
-  const cachedTokens = count(usage.prompt_tokens_details?.cached_tokens ?? timing.cache_n);
-  const promptRead = count(timing.prompt_n ?? packet.prompt_eval_count) ?? (tokensIn !== null && cachedTokens !== null ? Math.max(0, tokensIn - cachedTokens) : null);
-  const promptMs = count(timing.prompt_ms) ?? (count(packet.prompt_eval_duration) !== null ? packet.prompt_eval_duration / 1e6 : null);
+  // Native processed includes the reused prefix; prompt_n excludes it.
+  const processed = count(progress.processed);
+  const progressRead = processed !== null && cachedTokens !== null ? Math.max(0, processed - cachedTokens) : null;
+  const promptRead = timedRead ?? progressRead ?? count(packet.prompt_eval_count)
+    ?? (tokensIn !== null && cachedTokens !== null && processed === null ? Math.max(0, tokensIn - cachedTokens) : null);
+  const promptMs = count(timing.prompt_ms ?? progress.time_ms) ?? (count(packet.prompt_eval_duration) !== null ? packet.prompt_eval_duration / 1e6 : null);
   const decodeMs = count(timing.predicted_ms) ?? (count(packet.eval_duration) !== null ? packet.eval_duration / 1e6 : null);
   return Object.fromEntries(Object.entries({ tokensIn, tokensOut, cachedTokens, promptRead, promptMs, decodeMs,
     promptTps: positive(timing.prompt_per_second) ?? rate(promptRead, promptMs),

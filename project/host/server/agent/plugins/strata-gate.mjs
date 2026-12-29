@@ -47,7 +47,7 @@ const MEMORY_LOOKING = new Set(['memory_recall', 'memory_list', 'workspace_searc
 /** Tools that cannot change anything on this computer. Everything else asks. */
 export const READ_ONLY_TOOLS = new Set([
   'read', 'glob', 'grep', 'read_image', 'working_directory', 'todo_write', 'skill', 'present', 'lsp',
-  'get_goal', 'create_goal', 'update_goal', 'list_agents', 'list_subagent_models', 'job_list', 'job_output',
+  'get_goal', 'create_goal', 'update_goal', 'list_agents', 'list_subagent_models', 'basalt_find_tools', 'job_list', 'job_output',
   'ask_user_question', 'exit_plan_mode',
   // (web_search and web_fetch are not here: the first use in a chat asks, see webDecision.)
   // Delegation: the child it starts is governed by this same gate.

@@ -160,6 +160,110 @@ for (const [id, previous, next] of [
   });
 }
 
+test('all managed packages: same, older and unknown versions never fetch package bytes', async t => {
+  const root = await temporary(t);
+  for (const [id] of packages) {
+    let bytesRequested = 0;
+    const manager = managerFor(t, join(root, id), {
+      fetcher: async url => {
+        if (String(url).includes('api.github.com/')) return json([releaseFor(id)]);
+        bytesRequested++; return new Response(bytes);
+      }
+    });
+    const executable = await put(join(root, id, engineDefinition(id).program));
+    for (const version of ['v1.2.3', 'v2.0.0', 'unknown']) {
+      manager.save(id, {executable, version});
+      const pending = manager.install(id);
+      assert.throws(() => manager.install(id), /等待/);
+      const job = await finished(manager, id, pending);
+      assert.equal(job.skipped, true, id + ' ' + version + ' ' + job.message);
+      assert.equal(bytesRequested, 0);
+      assert.equal(manager.executable(id), executable);
+    }
+  }
+});
+
+test('Strata ignores unrelated releases, checks hardware and clears out-of-date reports when changing shape', async t => {
+  const root = await temporary(t);
+  const release = (pkg, backend, v) => {
+    const name = 'strata-' + pkg + '-' + v + '-windows-x86_64-' + backend + '.tar.gz';
+    return {tag_name: 'v0.2.42', assets: [{name, digest:'sha256:' + digest, size:bytes.length,
+      browser_download_url:'https://github.com/Niko1221/Strata/releases/download/v0.2.42/' + name}]};
+  };
+  const list = [{tag_name:'v0.2.44', assets:[]},release('engine','hip','0.1.99'),release('q4-lite','cuda-cuda13','0.1.94'),release('engine','cuda-cuda13','0.1.93')];
+  let requests = 0;
+  const manager = managerFor(t, root, { hardwareProbe:()=>[{name:'NVIDIA'}], fetcher:async url => {
+    if (!String(url).includes('api.github.com/')) requests++;
+    return json(list);
+  } });
+  const exe = await put(join(root, 'standard', 'strata.exe'));
+  manager.save('strata',{executable:exe,version:'0.1.93'});
+  assert.equal((await manager.check('strata')).version,'0.1.93');
+  assert.equal((await finished(manager,'strata',manager.install('strata'))).skipped,true);
+  const pending = manager.check('strata');
+  manager.save('strata',{variant:'q4_lite'});
+  await pending;
+  assert.equal(rowFor(manager,'strata').update,null);
+  assert.equal((await manager.check('strata')).version,'0.1.94');
+  manager.save('strata',{variant:'standard'});
+  assert.equal(manager.executable('strata'),exe);
+  assert.equal(rowFor(manager,'strata').version,'0.1.93');
+  assert.equal(requests,0);
+});
+
+test('llama.cpp probes the build once, rejects an older release and skips an empty batch', async t => {
+  const root = await temporary(t);
+  const exe = await put(join(root, 'engines', 'llama.cpp', 'cpu', 'llama-server.exe'));
+  let runs = 0, downloads = 0;
+  const manager = managerFor(t, root, {
+    runExecutable:async (path,args) => { runs++; assert.equal(path,exe); assert.deepEqual(args,['--version']); return {stderr:'version: 1.2.0-dev (build 13504, commit 53e4a1aa6)'}; },
+    fetcher:async url => { if (!String(url).includes('api.github.com/')) downloads++; return json([{tag_name:'b13503',prerelease:true,assets:[]}]); }
+  });
+  const job = await finished(manager,'llama.cpp',manager.install('llama.cpp'));
+  assert.equal(job.skipped,true);
+  assert.equal((await manager.check('llama.cpp')).current,'b13504');
+  assert.deepEqual(manager.installAll().engines,[]);
+  assert.equal(runs,1);
+  assert.equal(downloads,0);
+});
+
+test('older PolyStrata hotfix releases cannot trigger manual or automatic downgrade',async t=>{
+  const root=await temporary(t);
+  let downloads=0;
+  const manager=managerFor(t,root,{fetcher:async url=>{
+    if (!String(url).includes('api.github.com/')) { downloads++; throw Error('unexpected package request'); }
+    return json(String(url).includes('/PolyStrata/') ? ['18','10-hotfix','4-hotfix'].map(n=>releaseFor('polystrata','v0.2.20-poly.'+n)) : []);
+  }});
+  manager.save('polystrata',{version:'v0.2.20-poly.18',executable:await put(join(root,'strata-poly.exe'))});
+  const result=await manager.checkAndInstallAll();
+  assert.deepEqual(result.engines,[]);
+  assert.equal(rowFor(manager,'polystrata').update.version,'v0.2.20-poly.18');
+  assert.equal((await finished(manager,'polystrata',manager.install('polystrata'))).skipped,true);
+  assert.equal(compareEngineVersions('v0.2.20-poly.10-hotfix','v0.2.20-poly.10'),1);
+  assert.equal(downloads,0);
+});
+
+test('a partial CUDA publish cannot hide the newest complete build or trigger a partial download',async t=>{
+  const root=await temporary(t);
+  const releases=['b9','b10','b11'].map(tag=>{
+    const names=['llama-'+tag+'-bin-win-cuda-13.5-x64.zip','cudart-llama-bin-win-cuda-13.5-x64.zip'];
+    if(tag==='b11')names.shift();
+    if(tag==='b10')names.pop();
+    return {tag_name:tag, prerelease:true,assets:names.map(name=>({name,size:bytes.length,digest:'sha256:'+digest,
+      browser_download_url:'https://github.com/ggml-org/llama.cpp/releases/download/'+tag+'/'+name}))};
+  });
+  const manager=managerFor(t,root,{hardwareProbe:()=>[{name:'NVIDIA'}],fetcher:async()=>json(releases)});
+  const exe=await put(join(root,'selected','llama-server.exe'));
+  manager.save('llama.cpp',{version:'b8',executable:exe,backend:'auto'});
+  manager.save('llama.cpp',{backend:'cuda13',executable:''});
+  assert.equal(manager.executable('llama.cpp'),exe);
+  const report=await manager.check('llama.cpp');
+  assert.equal(report.version,'b9');
+  assert.equal(report.available,true);
+  manager.save('llama.cpp',{backend:'auto',executable:''});
+  assert.equal(manager.executable('llama.cpp'),exe);
+});
+
 test('unknown versions remain incomparable instead of implying an update or downgrade', () => {
   for (const [left, right] of [['unknown', 'v1.2.3'], ['v1.2.3', 'unknown'], ['', 'v1.2.3'], [null, null]]) {
     assert.equal(compareEngineVersions(left, right), null);
@@ -276,7 +380,7 @@ for (const scenario of ['safe', '../escape.exe', '/absolute.exe', 'C:\\escape.ex
       },
     });
     const old = await put(join(root, 'previous', 'magnitude.exe'));
-    manager.save('magnitude', { executable: old, version: 'v1.0.0', endpoint: 'http://127.0.0.1:4142', serviceModel: 'keep-me' });
+    manager.save('magnitude', { executable: old, version: 'v0.3.53', endpoint: 'http://127.0.0.1:4142', serviceModel: 'keep-me' });
     const before = await readFile(join(root, 'profile', 'engines.json'), 'utf8');
     const job = await finished(manager, 'magnitude', manager.install('magnitude'));
     if (scenario === 'safe') {

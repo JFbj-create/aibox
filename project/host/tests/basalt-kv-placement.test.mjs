@@ -25,13 +25,13 @@ test('native plan validation rejects incomplete, stale and malformed allocator r
   assert.equal(nativeMemoryPlan(JSON.stringify({ memory: memory() }), options).context, 1048576);
 });
 
-test('explicit planner rejection survives both a nonzero exit and a top-level error field', async () => {
+test('nonzero GPU estimates with a complete plan still permit an actual engine attempt', async () => {
   const m = { ...model, architecture: 'museglimmer', max_context: 262144, kv: 'nvfp4' };
   let calls = 0;
-  await assert.rejects(planBasaltKvPlacement({ model: m, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
+  const result = await planBasaltKvPlacement({ model: m, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
     runCommand: async () => { calls++; throw Object.assign(Error('exit 2'), { code: 2,
-      stdout: JSON.stringify({ error: 'not enough device memory', memory: museMemory() }) }); } }),
-    error => error.code === 'BASALT_MEMORY_INSUFFICIENT' && error.weightsExceedTotal);
+      stdout: JSON.stringify({ error: 'not enough device memory', memory: museMemory() }) }); } });
+  assert.equal(result.mode, 'native'); assert.match(result.notes[0], /仍将.*启动/);
   assert.equal(calls, 1);
 });
 
@@ -56,8 +56,8 @@ test('a just-unloaded GPU can settle before model startup without reducing any r
   assert.equal(plan.launchValues, undefined);
   assert.equal(m.max_context, 262144); assert.equal(m.kv, 'nvfp4');
   calls = 0;
-  await assert.rejects(planBasaltKvPlacement({ ...base, runCommand: async () => { calls++; return { stdout: JSON.stringify({ memory: museMemory() }) }; } }),
-    { code: 'BASALT_MEMORY_INSUFFICIENT' });
+  const busy = await planBasaltKvPlacement({ ...base, runCommand: async () => { calls++; return { stdout: JSON.stringify({ memory: museMemory() }) }; } });
+  assert.equal(busy.mode, 'native');
   assert.equal(calls, 1, 'physical capacity failures are never retried');
 });
 
@@ -72,13 +72,13 @@ test('GPU-release waiting is cancellable and never waits for unrelated applicati
   await assert.rejects(pending, { name: 'AbortError' });
   assert.equal(calls, 1);
   calls = 0;
-  await assert.rejects(planBasaltKvPlacement({ ...base, options: {} }), { code: 'BASALT_MEMORY_INSUFFICIENT' });
+  assert.equal((await planBasaltKvPlacement({ ...base, options: {} })).mode, 'native');
   assert.equal(calls, 1);
 });
 
 test('automatic KV-floor repair is rechecked once, retained for launch only, and never guessed from a generic OOM', async () => {
   const calls = [];
-  const base = { model, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs };
+  const base = { model, options: { kvPlacementMode: 'elastic' }, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs };
   const plan = await planBasaltKvPlacement({ ...base, runCommand: async (_exe, args) => {
     calls.push(args);
     return { stdout: JSON.stringify({ memory: memory(calls.length === 1
@@ -88,20 +88,22 @@ test('automatic KV-floor repair is rechecked once, retained for launch only, and
   assert.equal(value(calls[1], '--kv-pool'), '8064');
   for (const flag of ['--max-context', '--kv', '--max-running', '--prefill', '--spec']) assert.equal(value(calls[0], flag), value(calls[1], flag));
   let failedCalls = 0;
-  await assert.rejects(planBasaltKvPlacement({ ...base, runCommand: async () => {
+  const retained = await planBasaltKvPlacement({ ...base, runCommand: async () => {
     failedCalls++; return { stdout: JSON.stringify({ memory: memory({ verdict: 'no', why: 'limit is --kv-pool 8191' }) }) };
-  } }), error => error.kvFloorRetried === true);
+  } });
+  assert.equal(retained.mode, 'elastic'); assert.deepEqual(retained.launchValues, { kv_pool: 8064 });
   assert.equal(failedCalls, 2);
   assert.equal(model.kv_pool, undefined);
 });
 
-test('a refused native plan is not forgotten when an explicit streaming probe later times out', async () => {
+test('a streaming probe timeout does not turn a full-context estimate into a hard load gate', async () => {
   let calls = 0;
-  await assert.rejects(planBasaltKvPlacement({ model, options: { kvPlacementMode: 'streaming' }, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
+  const placement = await planBasaltKvPlacement({ model, options: { kvPlacementMode: 'streaming' }, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
     runCommand: async () => {
       if (++calls > 1) throw Error('streaming planner timed out');
       return { stdout: JSON.stringify({ memory: memory({ verdict: 'no', why: 'insufficient KV backing' }) }) };
-    } }), { code: 'BASALT_MEMORY_INSUFFICIENT' });
+    } });
+  assert.equal(placement.mode, 'elastic');
   assert.equal(calls, 2);
 });
 
@@ -112,19 +114,13 @@ const museMemory = (changes = {}) => ({ kv: 'nvfp4', context: 262144, verdict: '
     kv: { full: 1219286016 } }],
   host: { available: 8 * GiB, pinned: 0, ple: 0, pageable: 0 }, ...changes });
 
-test('a successful planning command with verdict no is a real failure, distinguishing weights from context', async () => {
+test('even estimated weights above GPU capacity defer to actual native placement without changing settings', async () => {
   const m = { ...model, architecture: 'museglimmer', max_context: 262144, kv: 'nvfp4' };
   let calls = 0;
-  await assert.rejects(planBasaltKvPlacement({ model: m, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
-    runCommand: async () => { calls++; return { stdout: JSON.stringify({ memory: museMemory() }) }; } }), error => {
-    assert.equal(error.code, 'BASALT_MEMORY_INSUFFICIENT');
-    assert.equal(error.weightsExceedTotal, true);
-    assert.match(error.message, /16\.60 GiB/);
-    assert.match(error.message, /7\.93 GiB/);
-    assert.match(error.message, /权重本身已超过.*仅降低上下文或把 KV 放入内存也无法解决/);
-    return true;
-  });
-  assert.equal(calls, 1);
+  const result = await planBasaltKvPlacement({ model: m, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
+    runCommand: async () => { calls++; return { stdout: JSON.stringify({ memory: museMemory() }) }; } });
+  assert.equal(result.mode, 'native'); assert.match(result.notes[0], /仍将/);
+  assert.equal(calls, 1); assert.equal(result.launchValues, undefined);
   assert.equal(m.max_context, 262144); assert.equal(m.kv, 'nvfp4');
 });
 
@@ -155,12 +151,23 @@ test('capacity diagnostics distinguish physical capacity, busy GPU and host RAM 
   assert.equal(nativeMemoryFailure(museMemory({ verdict: 'unknown' })), null);
 });
 
-test('refused Qwen plans are not swallowed by the planner fallback', async () => {
-  await assert.rejects(planBasaltKvPlacement({ model, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
-    runCommand: async () => ({ stdout: JSON.stringify({ memory: memory({ verdict: 'no', why: 'not enough space' }) }) }) }), { code: 'BASALT_MEMORY_INSUFFICIENT' });
+test('1M full-context KV estimates never prevent a native elastic load', async () => {
+  for (const architecture of ['qwen4exp', 'qwen35', 'gemma4', 'museglimmer']) {
+    const selected = { ...model, architecture };
+    const result = await planBasaltKvPlacement({ model: selected, options: {}, executable: 'engine.exe', port: 18500, buildArgs: buildBasaltArgs,
+      runCommand: async () => {
+        const reading = memory({ verdict: 'no', why: 'not enough space' });
+        Object.assign(reading.cards[0], { total: 7.93 * GiB, free: 6.27 * GiB, weights: 1.97 * GiB,
+          reserve: .5 * GiB, workspace: .63 * GiB, runtime: 0, kv: { full: 7.2 * GiB } });
+        return { stdout: JSON.stringify({ memory: reading }) };
+      } });
+    assert.equal(result.mode, architecture === 'qwen4exp' ? 'elastic' : 'native');
+    assert.equal(result.launchValues, undefined); assert.match(result.notes[0], /实际分配/);
+    assert.equal(selected.max_context, 1048576); assert.equal(selected.kv, 'int8');
+  }
 });
 
-test('an infeasible Muse model stops before spawning, retaining context, precision, drafts and vision settings', async t => {
+test('a GPU estimate permits real model startup and preserves actual engine errors and selected settings', async t => {
   const root = mkdtempSync(join(tmpdir(), 'basalt-muse-capacity-')), pack = join(root, 'muse.basalt');
   basaltFixture(pack, { architecture: 'museglimmer', context: 262144, vision: true });
   const selected = { id: 'muse', alias: 'muse-api', name: 'Muse', path: pack, engine: 'basalt', format: 'basalt',
@@ -172,15 +179,15 @@ test('an infeasible Muse model stops before spawning, retaining context, precisi
     fetcher: async () => { throw Error('offline'); },
     runCommand: async (_exe, args) => args.includes('--help') || args.includes('--list-flags')
       ? { stdout: '' } : { stdout: JSON.stringify({ memory: museMemory() }) },
-    spawnProcess: () => { spawned = true; throw Error('must not start an impossible load'); },
+    spawnProcess: () => { spawned = true; throw Error('actual native allocation failure'); },
   });
   t.after(async () => { await controller.close(); rmSync(root, { recursive: true, force: true }); });
   await controller.refresh();
   const job = controller.operation('load', { model: 'muse', context: 262144, vision: 'yes' });
   for (let n = 0; n < 100 && controller.state().jobs.find(item => item.id === job.id).state === 'running'; n++) await new Promise(resolve => setTimeout(resolve, 10));
   const done = controller.state().jobs.find(item => item.id === job.id);
-  assert.equal(done.state, 'error'); assert.match(done.error, /权重本身已超过/);
-  assert.equal(spawned, false); assert.equal(controller.state().instances.length, 0);
+  assert.equal(done.state, 'error'); assert.match(done.error, /actual native allocation failure/);
+  assert.equal(spawned, true); assert.equal(controller.state().instances.length, 0);
   const persisted = JSON.parse(readFileSync(file)).models[0];
   for (const field of ['max_context', 'kv', 'spec', 'vision_default']) assert.equal(persisted[field], selected[field]);
 });
@@ -207,12 +214,47 @@ test('preflight KV floor refusal is recovered once without a failed model proces
   });
   t.after(async () => { if (child) child.exitCode = 0; await controller.close(); rmSync(root, { recursive: true, force: true }); });
   await controller.refresh();
-  const job = controller.operation('load', { model: 'qwen', context: 1048576, vision: 'no' });
+  const job = controller.operation('load', { model: 'qwen', context: 1048576, vision: 'no', kvPlacementMode: 'elastic' });
   for (let n = 0; n < 200 && controller.state().jobs.find(item => item.id === job.id).state === 'running'; n++) await new Promise(resolve => setTimeout(resolve, 10));
   const done = controller.state().jobs.find(item => item.id === job.id);
   assert.equal(done.state, 'done', done.error); assert.equal(checks, 2); assert.equal(spawns, 1);
   assert.equal(value(launched, '--kv-pool'), '3712'); assert.equal(value(launched, '--max-context'), '1048576');
   assert.equal(value(launched, '--prefill'), '8192'); assert.equal(value(launched, '--kv'), 'int8');
+});
+
+test('a concrete Strata prompt-buffer OOM retries at half prefill while keeping 1M context, KV and parallelism', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'basalt-prefill-recovery-')), pack = join(root, 'qwen.basalt');
+  basaltFixture(pack, { context: 1048576 });
+  writeFileSync(join(root, 'basalt-models.json'), JSON.stringify({ models: [{ ...model, id: 'qwen-prefill', name: 'Qwen prefill',
+    path: pack, prefill: 512, vision_default: true }], engine: pack, preferences: {} }));
+  const socket = createServer(); await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port; await new Promise(resolve => socket.close(resolve));
+  const launches = [], children = [];
+  const controller = createNativeControl({ directory: root,
+    runCommand: async () => ({ stdout: JSON.stringify({ memory: memory({ verdict: 'fits' }) }) }),
+    spawnProcess: (_file, args, options) => {
+      launches.push(args);
+      const child = new EventEmitter(); child.exitCode = launches.length === 1 ? 1 : null; children.push(child);
+      if (launches.length === 1) writeFileSync(options.stdio[1], 'strata serve: prefill: device buffers for a chunk of 512 tokens do not fit (0 of 8123 MiB free); the GPU has too little free VRAM for the prompt path');
+      return child;
+    },
+    fetcher: async () => {
+      if (launches.length < 2) throw Error('not started');
+      return Response.json({ engine: { model: value(launches.at(-1), '--alias'), max_context: 1048576, version: '0.11.0' }, live: { state: 'idle' }, requests: [] });
+    },
+  });
+  t.after(async () => { for (const child of children) child.exitCode = 0; await controller.close(); rmSync(root, { recursive: true, force: true }); });
+  await controller.refresh(); controller.saveModelPort(port);
+  const job = controller.operation('load', { model: 'qwen-prefill', context: 1048576, vision: 'yes', parallel: 2, kvPlacementMode: 'elastic', values: { prefill: 512, kv: 'int8' } });
+  for (let n = 0; n < 300 && controller.state().jobs.find(item => item.id === job.id)?.state === 'running'; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  const outcome = controller.state().jobs.find(item => item.id === job.id);
+  assert.equal(outcome.state, 'done', JSON.stringify({ outcome, launches, logs: controller.logs() }));
+  assert.equal(launches.length, 2);
+  assert.equal(value(launches[0], '--prefill'), '512'); assert.equal(value(launches[1], '--prefill'), '256');
+  for (const flag of ['--max-context', '--kv', '--max-running', '--vision']) assert.equal(value(launches[0], flag), value(launches[1], flag));
+  assert.equal(value(launches[1], '--max-context'), '1048576'); assert.equal(value(launches[1], '--kv'), 'int8');
+  const stored = JSON.parse(readFileSync(join(root, 'basalt-models.json'), 'utf8')).models[0];
+  assert.equal(stored.prefill, 256); assert.equal(stored.max_context, 1048576); assert.equal(stored.kv, 'int8');
 });
 
 test('RAM budgets reserve pinned KV and headroom and never use zero as an automatic unlimited expert budget', () => {
@@ -257,6 +299,92 @@ test('explicit placements and tuning comparisons retain their settings', async (
   assert.equal(calls, 0);
 });
 
+test('explicit host placement backs a selected 1M context and validates the final expert budget', async () => {
+  const calls = [];
+  const selected = { ...model, kv: 'nvfp4' };
+  const result = await planBasaltKvPlacement({ model: selected, options: { parallel: 2, kvPlacementMode: 'streaming' }, executable: 'engine.exe', port: 18000,
+    buildArgs: buildBasaltArgs, runCommand: async (_file, args) => {
+      calls.push(args);
+      const streaming = args.includes('--kv-resident'), slots = Number(value(args, '--max-running'));
+      return { stdout: JSON.stringify({ memory: memory({ kv: 'nvfp4',
+        verdict: streaming && slots === 1 ? 'ram' : 'no',
+        host: { available: 24 * GiB, pinned: (streaming ? slots * 7 : 1) * GiB, ple: 0 },
+      }) }) };
+    } });
+  assert.equal(result.mode, 'streaming');
+  assert.equal(result.activeSlots, 1); assert.equal(result.requestedSlots, 2);
+  assert.equal(value(calls.at(-1), '--resident-budget-gib'), String(result.residentBudgetGiB));
+  assert.equal(value(calls.at(-1), '--max-context'), '1048576');
+  assert.equal(value(calls.at(-1), '--kv'), 'nvfp4');
+  assert.equal(selected.max_running, 6); assert.equal(selected.kv_resident, undefined);
+});
+
+test('a final mapping-budget refusal rejects that placement and a smaller checked window can run', async () => {
+  const calls = [];
+  const result = await planBasaltKvPlacement({ model, options: { parallel: 1, kvPlacementMode: 'streaming' }, executable: 'engine.exe', port: 18000,
+    buildArgs: buildBasaltArgs, runCommand: async (_file, args) => {
+      calls.push(args);
+      const streamed = args.includes('--kv-resident');
+      const finalBudget = Number(value(args, '--resident-budget-gib')) > .25;
+      const tooLarge = Number(value(args, '--kv-resident')) === 65536 && finalBudget;
+      return { stdout: JSON.stringify({ memory: memory({ verdict: !streamed || tooLarge ? 'no' : 'ram' }) }) };
+    } });
+  assert.equal(result.mode, 'streaming'); assert.equal(result.resident, 32768);
+  assert.ok(calls.some(args => value(args, '--kv-resident') === '65536' && Number(value(args, '--resident-budget-gib')) > .25));
+  assert.equal(value(calls.at(-1), '--kv-resident'), '32768');
+});
+
+test('a context that fits the GPU retains elastic KV and does not reserve host backing', async () => {
+  let calls = 0;
+  const reading = memory(); reading.cards[0].kv.full = GiB;
+  const result = await planBasaltKvPlacement({ model, options: {}, executable: 'engine.exe', port: 18000,
+    buildArgs: buildBasaltArgs, runCommand: async () => { calls++; return { stdout: JSON.stringify({ memory: reading }) }; } });
+  assert.equal(result.mode, 'elastic'); assert.equal(calls, 1);
+});
+
+test('a full-context estimate alone cannot force streaming, reduce concurrency or reserve extra host RAM', async () => {
+  for (const verdict of ['no', 'ram']) {
+    const calls = [];
+    const result = await planBasaltKvPlacement({ model, options: { parallel: 6 }, executable: 'engine.exe', port: 18000,
+      buildArgs: buildBasaltArgs, runCommand: async (_file, args) => {
+        calls.push(args); return { stdout: JSON.stringify({ memory: memory({ verdict }) }) };
+      } });
+    assert.equal(result.mode, 'elastic'); assert.equal(calls.length, 1);
+    assert.equal(result.launchValues, undefined);
+    assert.ok(!calls[0].includes('--kv-resident'));
+    assert.equal(value(calls[0], '--max-running'), '6');
+    assert.equal(value(calls[0], '--max-context'), '1048576');
+    assert.equal(value(calls[0], '--spec'), '8');
+    assert.equal(value(calls[0], '--ram-reserve-mib'), '0');
+  }
+});
+
+test('a backend that ignores planned host backing never reaches ready with a misleading 1M capacity', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'basalt-kv-ignored-')), pack = join(root, 'model.basalt');
+  basaltFixture(pack, { context: 1048576 });
+  writeFileSync(join(root, 'basalt-models.json'), JSON.stringify({ models: [{ ...model, id: 'ignored', path: pack }], engine: pack, preferences: {} }));
+  const socket = createServer(); await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const port = socket.address().port; await new Promise(resolve => socket.close(resolve));
+  let child, launched;
+  const controller = createNativeControl({ directory: root,
+    runCommand: async () => ({ stdout: JSON.stringify({ memory: memory() }) }),
+    spawnProcess: (_file, args) => { launched = args; child = new EventEmitter(); child.exitCode = null; return child; },
+    fetcher: async () => {
+      if (!launched) throw Error('offline');
+      child.exitCode = 0;
+      return Response.json({ engine: { model: value(launched, '--alias'), max_context: 1048576, kv_resident: 0, version: '0.11.0' }, live: { state: 'idle' } });
+    },
+  });
+  t.after(async () => { if (child) child.exitCode = 0; await controller.close(); rmSync(root, { recursive: true, force: true }); });
+  await controller.refresh(); controller.saveModelPort(port);
+  const job = controller.operation('load', { model: 'ignored', context: 1048576, kvPlacementMode: 'streaming' });
+  for (let n = 0; n < 200 && controller.state().jobs.find(item => item.id === job.id)?.state === 'running'; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  const outcome = controller.state().jobs.find(item => item.id === job.id);
+  assert.equal(outcome.state, 'error'); assert.match(outcome.error, /没有启用.*KV 分层/);
+  assert.equal(controller.state().instances.length, 0);
+  assert.equal(JSON.parse(readFileSync(join(root, 'basalt-models.json'))).models[0].max_context, 1048576);
+});
+
 test('unknown planners and unavailable RAM keep elastic KV and cancellation does not load the model', async () => {
   const base = { model, options: {}, executable: 'engine.exe', port: 18000, buildArgs: buildBasaltArgs };
   assert.equal((await planBasaltKvPlacement({ ...base, runCommand: async () => { throw Error('timeout'); } })).mode, 'elastic');
@@ -265,7 +393,7 @@ test('unknown planners and unavailable RAM keep elastic KV and cancellation does
   await assert.rejects(planBasaltKvPlacement({ ...base, signal: controller.signal, runCommand: async () => ({}) }), { name: 'AbortError' });
 });
 
-test('model load keeps the GPU fast path and preserves the saved context and expert preference', async t => {
+test('a refused 1M estimate reaches a ready engine without forcing CPU streaming or reducing saved settings', async t => {
   const root = mkdtempSync(join(tmpdir(), 'basalt-kv-load-')), pack = join(root, 'test.basalt'), directory = join(root, 'data');
   mkdirSync(directory);
   basaltFixture(pack, { context: 1048576 });
@@ -280,7 +408,7 @@ test('model load keeps the GPU fast path and preserves the saved context and exp
       if (!launched) throw Error('not started');
       return new Response(JSON.stringify({ engine: { model: value(launched, '--alias'), max_context: 1048576, kv_resident: 65536, engine: '0.11.0' }, live: { state: 'idle' }, requests: [] }));
     },
-    runCommand: async (_file, args) => ({ stdout: JSON.stringify({ memory: memory({ host: { available: 24 * GiB, pinned: args.includes('--kv-resident') ? Number(value(args, '--max-running')) * 8 * GiB : GiB, ple: 0 } }) }) }),
+    runCommand: async (_file, args) => ({ stdout: JSON.stringify({ memory: memory({ verdict: 'no', why: 'insufficient full context capacity', host: { available: 24 * GiB, pinned: args.includes('--kv-resident') ? Number(value(args, '--max-running')) * 8 * GiB : GiB, ple: 0 } }) }) }),
     spawnProcess: (_file, args) => { launched = args; child = new EventEmitter(); child.exitCode = null; return child; },
   });
   t.after(async () => { if (child) child.exitCode = 0; await controller.close(); rmSync(root, { recursive: true, force: true }); });
@@ -294,6 +422,8 @@ test('model load keeps the GPU fast path and preserves the saved context and exp
   assert.ok(!launched.includes('--resident-cpu-experts'));
   assert.equal(value(launched, '--max-running'), '6');
   assert.equal(value(launched, '--max-context'), '1048576');
+  assert.equal(value(launched, '--kv'), 'int8');
+  assert.equal(state.instances[0].status, 'ready');
   assert.equal(state.instances[0].kvPlacement.mode, 'elastic');
   assert.ok(phases.includes('planning'));
   const stored = JSON.parse(readFileSync(join(directory, 'basalt-models.json'), 'utf8')).models[0];
@@ -325,7 +455,7 @@ test('KV-floor recovery retains prefill throughput settings and does not persist
   });
   t.after(async () => { for (const child of children) child.exitCode = 0; await controller.close(); rmSync(root, { recursive: true, force: true }); });
   await controller.refresh(); controller.saveModelPort(port);
-  const job = controller.operation('install', { customModelId: 'floor-test', context: 1048576, vision: 'no', values: { prefill: 2048 } });
+  const job = controller.operation('install', { customModelId: 'floor-test', context: 1048576, vision: 'no', kvPlacementMode: 'elastic', values: { prefill: 2048 } });
   for (let n = 0; n < 300 && controller.state().jobs.find(j => j.id === job.id)?.state === 'running'; n++) await new Promise(resolve => setTimeout(resolve, 10));
   const outcome = controller.state().jobs.find(j => j.id === job.id);
   assert.equal(outcome.state, 'done', JSON.stringify({ outcome, launches, logs: controller.logs() }));
@@ -363,4 +493,41 @@ test('unloading during memory planning cancels the probe and never starts a mode
   assert.equal(aborted, true); assert.equal(spawned, false);
   assert.equal(controller.state().instances.length, 0);
   assert.equal(controller.state().jobs.find(j => j.id === job.id).state, 'cancelled');
+});
+
+test('native capacity selects verified backing without writing per-model overrides; tune and reload agree', async () => {
+  const pack = { ...model, kv: 'nvfp4', kv_resident: 0, max_running: 2, launchOverrides: ['kv_resident'], draftModes: ['mtp', 'dflash2'] };
+  const before = structuredClone(pack);
+  for (const persist of [true, false]) {
+    const options = { engine: 'basalt', kv: 'int8', values: { kv: 'nvfp4' }, persist, autotuneTrial: !persist };
+    const plan = await planBasaltKvPlacement({ model: pack, options, executable: 'engine.exe', port: 18000,
+      buildArgs: buildBasaltArgs, runCommand: async (_, args) => {
+        assert.equal(value(args, '--kv'), 'nvfp4');
+        const supported = Number(value(args, '--kv-resident')) > 0 && value(args, '--max-running') === '1';
+        return { stdout: JSON.stringify({ memory: memory({ kv: 'nvfp4', experts: { total: 10240 },
+          largest_context: { nvfp4: { starts: supported ? 1048576 : 300000, fits: 0 } }, verdict: supported ? 'ram' : 'no' }) }) };
+      } });
+    assert.equal(plan.mode, 'streaming');
+    assert.equal(plan.activeSlots, 1);
+    const args = buildBasaltArgs(pack, { ...options, kvPlacement: plan }, 18000);
+    assert.equal(value(args, '--max-context'), '1048576');
+    assert.equal(value(args, '--drafter'), 'mtp');
+    assert.ok(!args.includes('--kv-pool'));
+    assert.deepEqual(pack, before);
+  }
+});
+
+test('paging-capable native build keeps GPU-first allocation and manual drafter selection',async()=>{
+  for (const drafting of ['auto', 'dflash2']) {
+    const pack = {...model, draftModes:['mtp','dflash2'], kv_resident:0};
+    const options={engine:'basalt',parallel:2,nativePaging:true,values:{drafting}};
+    const result=await planBasaltKvPlacement({model:pack,options,executable:'engine.exe',port:18000,buildArgs:buildBasaltArgs,
+      runCommand:async()=>({stdout:JSON.stringify({memory:memory({verdict:'no',experts:{total:10240},
+        largest_context:{int8:{starts:300000,fits:0}}})})})});
+    assert.equal(result.verifyPaging,true);
+    const args=buildBasaltArgs(pack,{...options,kvPlacement:result},18000);
+    assert.equal(value(args,'--drafter'),drafting==='auto'?'mtp':drafting);
+    assert.equal(value(args,'--max-running'),'2');
+    assert.equal(value(args,'--kv-resident'),'0');
+  }
 });

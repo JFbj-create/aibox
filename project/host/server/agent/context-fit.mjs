@@ -43,25 +43,38 @@ export function decideFit({ window, pressure = 0, base: given = BASE_TOKENS, mes
  * The model server's count of a text (its tokenizer and chat template), through its Anthropic-style count endpoint.
  * Returns the number, or null when it cannot be had (an old engine, a server that is busy, a timeout): then nothing is blocked.
  */
-export async function countTokens({ baseUrl, key = '', model = '', text, fetchImpl = fetch, timeoutMs = 8000 }) {
+const unavailable = new Map();
+export async function countTokens({ baseUrl, signal: parent, key = '', model = '', text, fetchImpl = fetch, timeoutMs = 8000 }) {
   try {
     const root = String(baseUrl ?? '').replace(/\/v1\/?$/, '').replace(/\/$/, '');
-    const signal = AbortSignal.timeout(timeoutMs);
+    parent?.throwIfAborted();
+    const timer = AbortSignal.timeout(timeoutMs);
+    const signal = parent ? AbortSignal.any([parent, timer]) : timer;
+    // Only cache explicit "endpoint unsupported" responses from real servers.
+    const missing = url => fetchImpl === fetch && unavailable.get(url) > Date.now();
+    function remember(url, response) {
+      if (![404, 405, 501].includes(response.status)) return false;
+      if (fetchImpl === fetch) {
+        if (unavailable.size >= 64) unavailable.delete(unavailable.keys().next().value);
+        unavailable.set(url, Date.now() + 60000);
+      }
+      return true;
+    }
     const headers = { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}`, 'x-api-key': key } : {}) };
-    const res = await fetchImpl(`${root}/v1/messages/count_tokens`, {
+    const res = missing(root) ? null : await fetchImpl(`${root}/v1/messages/count_tokens`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model, messages: [{ role: 'user', content: String(text) }] }),
       signal,
     });
     let n;
-    if (res.ok) n = Number((await res.json())?.input_tokens);
+    if (res?.ok) n = Number((await res.json())?.input_tokens);
     else {
-      if (![404, 405, 501].includes(res.status)) return null;
+      if (res && !remember(root, res) || missing(root + "/tokenize")) return null;
       // llama.cpp exposes its own tokenizer rather than Anthropic's count route.
       const fallback = await fetchImpl(`${root}/tokenize`, { method: 'POST', headers, signal,
         body: JSON.stringify({ content: String(text), add_special: true }) });
-      if (!fallback.ok) return null;
+      if (!fallback.ok) { remember(root + "/tokenize", fallback); return null; }
       const tokens = (await fallback.json())?.tokens;
       n = Array.isArray(tokens) ? tokens.length + 16 : NaN;
     }

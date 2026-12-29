@@ -54,6 +54,8 @@ public:
     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
     bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
     void reset();
+    /// Shrinks allocation-backed host VMM in place at whole backing pieces; readers must already be stopped.
+    uint64_t trim(uint64_t keep);
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }

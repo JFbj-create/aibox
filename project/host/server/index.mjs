@@ -9,6 +9,7 @@ import { createBasaltPlatform } from './basalt-platform.mjs';
 import { basaltEnabled } from './basalt-bootstrap.mjs';
 import { createNativeControl as createBasaltControl } from './basalt-control.mjs';
 import { modelContext } from './basalt-context.mjs';
+import { contextLimits } from './context-pressure.mjs';
 import { createBasaltDownloads } from './basalt-downloads.mjs';
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { engineProgressMark } from './agent/engine-progress.mjs';
@@ -175,7 +176,7 @@ if (control && process.platform === 'win32' && !process.env.STRATA_NO_REPAIR_ACC
 /* Which window shows the page (the app window or, when that cannot run, a browser tab) and what only the app window can do: app-ui.mjs. */
 const appUi = createAppUi({ shutdown: () => shutdown() });
 /* The app's version has one source: the desktop shell passes it (STRATA_APP_VERSION, from app/desktop/src-tauri/Cargo.toml). Outside the app it is read from the same file in a checkout, else 'dev'. */
-function appVersion() { return basaltEnabled ? '0.2.46' : appVersionFrom({ env: process.env, here: HERE }); }
+function appVersion() { return basaltEnabled ? '0.2.47' : appVersionFrom({ env: process.env, here: HERE }); }
 const appUpdater = appUi.updater;
 const shellNotifier = createShellNotifier();
 /** What the page needs for the desktop settings: whether this is the desktop app, the port in use, the saved choices and a busy-port notice. */
@@ -218,7 +219,10 @@ basaltPlatform = basaltEnabled ? createBasaltPlatform({ native, directory: store
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
    state and the chat falls back to the direct path with a notice, never silently to another model. */
 // What the person chose in Settings -> Tools (tool groups, web search service and key, the browser, their own tools).
-const llmProxy = createLlmProxy({ targetOf: key => agent.llmTarget(key), sessionOf: id => agent.chatOfSession(id) ?? id, samplingNow: () => samplingFromExpert(store.get().expert), onMarker: marker => agent.noteToolMarker(marker) });
+const llmProxy = createLlmProxy({
+  onProgress: (chatId, instanceId, progress) => agent.noteLocalProgress(chatId, instanceId, progress),
+  instanceOf: base => native.readyInstances().find(i => (i.baseUrl || 'http://127.0.0.1:' + i.port) + '/v1' === base),
+  targetOf: key => agent.llmTarget(key), sessionOf: id => agent.chatOfSession(id) ?? id, samplingNow: () => samplingFromExpert(store.get().expert), onMarker: marker => agent.noteToolMarker(marker) });
 const agentTools = createAgentTools({ read: () => store.get().agentTools, write: value => store.update({ agentTools: value }), dataDir: store.DATA_DIR, browser: () => ({ ...findBrowser(), cli: findPlaywrightMcp(agent.harnessDir()) }) });
 agentTools.ensureFile();
 const visionProbe = createVisionProbe();
@@ -339,7 +343,7 @@ const agent = createAgentBridge({
   defaultLocalId: () => native.defaultInstanceId(),
   localInstances: () => native.readyInstances().map(i => ({
     id: i.id, label: i.label, baseUrl: (i.baseUrl ? i.baseUrl + '/v1' : `http://127.0.0.1:${i.port}/v1`), modelId: i.apiModelId, arch: i.arch ?? null,
-    context: modelContext(i.metrics?.engine?.max_context, i.context), key: i.key, vision: i.vision,
+    context: modelContext(contextLimits(i).window), activeKv: contextLimits(i).shared, key: i.key, vision: i.vision,
     // The engine's request slots: helper agents never outnumber them.
     slots: i.metrics?.live?.slots?.length || i.parallel || 1,
     // The tool servers set up for this model (Settings, Tools): the agent connects to the same ones.
@@ -871,7 +875,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:(instance.baseUrl ? instance.baseUrl + '/v1' : `http://127.0.0.1:${instance.port}/v1`),modelId:instance.apiModelId,authorization:instance.key,sessionId,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>{if(frame.type==='delta'||frame.type==='reasoning')serving.mark(entry.id,{phase:frame.type==='reasoning'?'thinking':'generating'});if(frame.type==='stats')serving.mark(entry.id,Object.fromEntries(['tokensIn','tokensOut','tps','promptTps','cachedTokens','promptMs','decodeMs'].filter(key=>frame[key]!==undefined).map(key=>[key,frame[key]])));onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)});}});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,...(e.code?{code:e.code}:{}),...(e.details?{details:e.details}:{}),requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({instance,baseUrl:(instance.baseUrl ? instance.baseUrl + '/v1' : `http://127.0.0.1:${instance.port}/v1`),modelId:instance.apiModelId,authorization:instance.key,sessionId,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>{if(frame.type==='queued')serving.mark(entry.id,{state:'queued'});if(['start','compacting','resuming'].includes(frame.type))serving.mark(entry.id,{state:'generating',phase:'reading'});if(frame.type==='delta'||frame.type==='reasoning')serving.mark(entry.id,{phase:frame.type==='reasoning'?'thinking':'generating'});if(frame.type==='stats')serving.mark(entry.id,Object.fromEntries(['tokensIn','tokensOut','tps','promptTps','cachedTokens','promptRead','promptMs','decodeMs'].filter(key=>frame[key]!==undefined).map(key=>[key,frame[key]])));onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)});}});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,...(e.code?{code:e.code}:{}),...(e.details?{details:e.details}:{}),requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -913,6 +917,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       };
       try {
         result = await streamChat({
+          instance: { id: instance.id, context: contextMax }, sessionId,
           message: withSkills(skillState, message, workspaceId),
           history: historyWithSkills(skillState, history, workspaceId),
           systemPrompt,
@@ -1874,7 +1879,7 @@ async function api(req, res, path, method, url) {
       throw err;
     }
   }
-  if (path === '/api/updates/check' && method === 'GET' && basaltEnabled) return json(res, 200, await native.checkUpdates());
+  if (path === '/api/updates/check' && method === 'GET' && basaltEnabled) return json(res, 200, await basaltPlatform.checkUpdates());
   if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
   if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
 

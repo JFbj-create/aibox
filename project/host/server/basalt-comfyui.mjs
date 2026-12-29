@@ -3,8 +3,8 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path
 import { randomUUID, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
-import { COMFY_MANIFEST, comfyInstalledRoot, installComfy } from './basalt-comfy-install.mjs';
-import { latestRelease, compareVersions } from './basalt-updates.mjs';
+import { COMFY_MANIFEST, comfyInstallation, comfyReleaseAsset, installComfy } from './basalt-comfy-install.mjs';
+import { latestRelease, updateDecision } from './basalt-updates.mjs';
 import { builtInWorkflows, createWorkflowRecord, workflowSummary, workflowToPrompt, workflowWithPrompt, parseWorkflow, WORKFLOW_SOURCES } from './basalt-comfy-workflows.mjs';
 
 const read = (p, fallback) => { try { return JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch { return fallback; } };
@@ -93,7 +93,8 @@ export function createComfyManager({ directory, installBase, fetcher = fetch, sp
     return response.json();
   }
   const post = (path, body) => request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  function installed() { const pointer = read(join(base, 'current.json'), {}); return { root: comfyInstalledRoot(base), version: pointer.version || null }; }
+  const installed = () => comfyInstallation(base);
+  let checkSerial = 0;
   function models() {
     return saved.packs.map(p => {
       const required = [p.path, p.vae, ...(p.textEncoders || [])], missing = required.filter(f => !f || !existsSync(f));
@@ -111,6 +112,8 @@ export function createComfyManager({ directory, installBase, fetcher = fetch, sp
     return { id: 'comfyui', name: 'ComfyUI', repo: COMFY_MANIFEST.repository, formats: ['safetensors','ckpt','gguf'], summary: '画图与视频 · 工作流创作', description: '联网安装独立环境；启动前检查模型本体、VAE 和文本编码器。支持原版工作流与编辑器。', installed: s.installed, bundled: false, version: s.version, config: { executable: s.root, mode: 'managed', endpoint: s.endpoint, gpuLayers: 'auto' }, update: checked, job: installation };
   }
   function configure(input) {
+    if (installation?.state === 'running') throw new Error('请等待 ComfyUI 更新完成。');
+    if (input.variant && input.variant !== saved.variant) { checkSerial++; checked = null; }
     if (live(child) || connecting) throw new Error('请先停止 ComfyUI 再修改安装规格或端口。');
     if (input.port !== undefined && (!Number.isInteger(input.port) || input.port < 1024 || input.port > 65535)) throw new Error('端口应为 1024 到 65535 之间的整数。');
     if (input.variant !== undefined && !COMFY_MANIFEST.assets[input.variant]) throw new Error('安装规格无效。');
@@ -319,13 +322,37 @@ export function createComfyManager({ directory, installBase, fetcher = fetch, sp
     }
     const query=new URLSearchParams({filename:output.filename,subfolder:output.subfolder||'',type:output.type||'output'}),response=await fetcher(endpoint()+'/view?'+query,{signal:AbortSignal.timeout(120000)});if(!response.ok||!response.body)throw new Error('结果文件无法读取，请确认 ComfyUI 仍在运行。');const type=response.headers.get('content-type')||'application/octet-stream';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff','cache-control':'no-store',...(!/^(image|video|audio)\//.test(type)?{'content-disposition':'attachment'}:{})});await new Promise((done,reject)=>{const stream=Readable.fromWeb(response.body);stream.on('error',reject);res.on('close',()=>{stream.destroy();done();});stream.on('end',done);stream.pipe(res);});}
   async function upload(input){if(!running)throw new Error('请先启动 ComfyUI。');if(typeof input.data!=='string'||input.data.length>24*1024**2||!/^data:image\/(png|jpeg|webp);base64,/.test(input.data))throw new Error('请选择小于 16 MB 的 PNG、JPEG 或 WebP 图片。');const bytes=Buffer.from(input.data.split(',')[1],'base64');const form=new FormData();form.set('image',new Blob([bytes]),`basalt-${randomUUID()}.${/png/.test(input.data.slice(0,24))?'png':/webp/.test(input.data.slice(0,24))?'webp':'jpg'}`);form.set('overwrite','false');return request('/upload/image',{method:'POST',body:form},30000);}
-  async function check(){try{const release=await latestRelease(COMFY_MANIFEST.repository,{fetcher});const s=installed();checked={version:release?.tag_name,current:s.version,available:!s.version||compareVersions(release?.tag_name,s.version)>0,message:release?`可用版本 ${release.tag_name}，下载时测速并校验官方摘要。`:'未找到正式版本。'};}catch(e){checked={error:e.message};}return checked;}
+  async function check() {
+    const serial = ++checkSerial;
+    let report;
+    try {
+      const release = await latestRelease(COMFY_MANIFEST.repository, {fetcher});
+      if (!release) throw new Error('未找到 ComfyUI 正式版本。');
+      const s = installed();
+      report = updateDecision(!!s.root, s.version, release.tag_name);
+      if (report.available) {
+        comfyReleaseAsset(release, saved.variant);
+        report.message = '可用版本 ' + report.version + '，下载时测速并校验官方摘要。';
+      }
+    } catch (e) { report = { error:e.message, available:false }; }
+    if (serial !== checkSerial) return { available:false };
+    return checked = report;
+  }
   function installEngine(input={}){
     if(installation?.state==='running')return installation;
     if(live(child)||connecting)throw new Error('请先停止 ComfyUI 再安装更新。');
     if(input.variant||input.cpu!==undefined)configure(input);
-    installAbort=new AbortController();installation={id:randomUUID(),state:'running',percent:0,message:'准备联网安装 ComfyUI…',path:base};
-    void install({base,variant:saved.variant,update:!!input.update,signal:installAbort.signal,onProgress:p=>{installation={...installation,...p};}}).then(()=>{installation={...installation,state:'done',percent:100};}).catch(e=>{installation={...installation,state:'error',message:e.message};});return installation;
+    const update = !!installed().root || input.update === true;
+    checkSerial++;
+    installAbort=new AbortController();installation={id:randomUUID(),state:'running',percent:0,message:update ? '正在检查 ComfyUI 版本…' : '准备联网安装 ComfyUI…',path:base};
+    void install({base, variant:saved.variant, update, fetcher, signal:installAbort.signal,
+      onProgress:p => { installation = { ...installation, ...p }; }
+    }).then(result => {
+      checkSerial++;
+      checked = result?.report || updateDecision(true, installed().version, installed().version);
+      installation = { ...installation, state:'done', percent:100, skipped: !!result?.skipped };
+    }).catch(e => { installation = { ...installation, state:'error', message:e.message }; });
+    return installation;
   }
   return {state,models,engineRow,configure,savePack,detect: detectComfyAssets,removePack,start,stop,check,install:installEngine,catalog,workflow,saveWorkflow,deleteWorkflow,inspectWorkflow,generate,cancel,serveOutput,upload,pollJobs,prepared,
     cancelInstall(){installAbort?.abort(new Error('安装已取消，下载分段已保留。'));return state();},

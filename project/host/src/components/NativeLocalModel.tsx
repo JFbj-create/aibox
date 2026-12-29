@@ -18,7 +18,7 @@ import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/cus
 interface Preview { path: string; preview: { model_dir?: string; setup_path?: string; file_kind?: 'gguf' | 'basalt'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
 
 /** The model families Basalt's own engines run, in the words of the unsupported-variant message. */
-export const SUPPORTED_FAMILIES_TEXT = 'Basalt runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .basalt or .gguf files.';
+export const SUPPORTED_FAMILIES_TEXT = 'aibox runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .basalt or .gguf files.';
 
 /** The words for why a folder of model files cannot be used: a sentence and what to do, the checker's own codes under Details. */
 export function problem(issues: string[]): { message: string; next: string } {
@@ -30,7 +30,7 @@ export function problem(issues: string[]): { message: string; next: string } {
     if (has(/unsupported_architecture|unsupported_or_missing_architecture/))
         return { message: 'This model type isn’t supported by the Basalt engine.', next: 'Add it as a Custom model API instead: start it with llama-server, then open Settings > Models > Add model provider > Custom model API.' };
     if (has(/unrecognized_or_unsupported_model_variant|expert_quantization|tokenizer/))
-        return { message: 'Basalt can’t run these files yet.', next: SUPPORTED_FAMILIES_TEXT };
+        return { message: 'aibox can’t run these files yet.', next: SUPPORTED_FAMILIES_TEXT };
     return { message: 'These files could not be checked.', next: 'Check that the folder holds complete .basalt or .gguf files, then try again. The file named under Details says what is wrong with it.' };
 }
 
@@ -99,7 +99,7 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
       <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
       <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>
-      {tr(isCustom ? <label className="input-field local-model-name"><span>{tr("Display name")}</span><input className="st-input" aria-label={tr("Display name")} value={label} maxLength={80} spellCheck={false} disabled={pending || !!active} onChange={e => setLabel(e.target.value)}/><small className="muted">{tr("This is how the model is listed in Basalt. Your files stay where they are.")}</small></label> : null)}
+      {tr(isCustom ? <label className="input-field local-model-name"><span>{tr("Display name")}</span><input className="st-input" aria-label={tr("Display name")} value={label} maxLength={80} spellCheck={false} disabled={pending || !!active} onChange={e => setLabel(e.target.value)}/><small className="muted">{tr("This is how the model is listed in aibox. Your files stay where they are.")}</small></label> : null)}
       <p className="small muted">{tr("{0} files · {1}", [checked.preview.file_count, sizeGb(checked.preview.total_bytes / 1024 ** 3)])}</p>
       {tr(checked.preview.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
       {tr(launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{checked.preview.file_kind === 'gguf' ? '添加到模型库' : tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>)}

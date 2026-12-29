@@ -1,6 +1,6 @@
 /**
- * The version the person sees as "Basalt". It is the DESKTOP APP's version (0.2.3), not that of Basalt Control, the tools the app runs
- * (0.1.45, the version of the Terminal). Showing Control's number as "Basalt" made a tester report "Basalt 0.1.45" for the 0.2.3 app.
+ * The version the person sees as "aibox". It is the DESKTOP APP's version (0.2.3), not that of aibox Control, the tools the app runs
+ * (0.1.45, the version of the Terminal). Showing Control's number as "aibox" made a tester report "aibox 0.1.45" for the 0.2.3 app.
  * Without a real app version (a source checkout reports 'dev') the other number is the best there is.
  */
 export function appVersionLabel(app: string | null | undefined, control?: string | null): string | undefined {
@@ -15,10 +15,10 @@ export function releaseVersionBadge(version: string | null | undefined): string 
   return /^\d/.test(v) ? `v${v}` : v;
 }
 
-/** Build the window / tab title showing Basalt's app and engine versions without cluttering the sidebar. */
+/** Build the window / tab title showing aibox's app and engine versions without cluttering the sidebar. */
 export function formatWindowTitle(appVersion: string | null | undefined, engineVersion?: string | null): string {
   const app = releaseVersionBadge(appVersion);
   const engine = typeof engineVersion === 'string' && engineVersion.trim() && engineVersion.trim().toLowerCase() !== 'not installed' ? engineVersion.trim() : '';
-  if (!app && !engine) return 'Basalt';
-  return [app ? `Basalt ${app}` : 'Basalt', engine ? `Engine ${engine}` : ''].filter(Boolean).join(' · ');
+  if (!app && !engine) return 'aibox';
+  return [app ? `aibox ${app}` : 'aibox', engine ? `Engine ${engine}` : ''].filter(Boolean).join(' · ');
 }

@@ -15,6 +15,12 @@ export function candidateKey(candidate) {
   if (isBasaltFamily(options.engine) && (options.values?.drafting === 'off' || options.values?.q4_mtp === 'off')) {
     const values = { ...options.values }; delete values.spec; options.values = values;
   }
+  if (isBasaltFamily(options.engine) && Number(options.values?.kv_resident) === 0) {
+    const values = { ...options.values }; delete values.kv_resident; options.values = values;
+  }
+  if (isBasaltFamily(options.engine) && typeof options.values?.spec === 'number' && options.values.spec >= 0 && options.values.spec < 2) {
+    options.values = { ...options.values, spec: 0 }; // native serve treats both 0 and 1 as no speculation
+  }
   // --fit-target is inactive with a manual layer count. Such a no-op must not
   // consume another test slot, including when combining the measured winners.
   if (options.engine === 'llama.cpp' && options.gpuLayers !== 'auto') delete options.vramReserve;
@@ -75,7 +81,8 @@ const around = (value, factors, bounds = [1, Number.MAX_SAFE_INTEGER]) => {
 
 export function tuningCandidates(model, args, engineManager, recommendEngine) {
   const depth = args.tuningDepth === 'extreme' ? 'extreme' : 'normal';
-  const requested = { ...args }; delete requested.tuningDepth; delete requested.resumeFrom;
+  const requested = { ...args }; delete requested.tuningDepth; delete requested.resumeFrom; delete requested.kvMinimumBits;
+  if (args.kvMinimumBits !== undefined && ![4, 8].includes(args.kvMinimumBits)) throw new Error('KV 精度下限仅支持 4 位或 8 位。');
   const engine = requested.engine || model.engine || recommendEngine(model.format || 'gguf', engineManager.state().defaultEngine);
   if (!isBasaltFamily(engine) && !['strata', 'llama.cpp', 'ollama', 'koboldcpp', 'powerinfer'].includes(engine)) throw new Error('此引擎使用独立服务，当前接口不能更改加载参数，暂不支持自动调优。');
   const config = engineManager.config(engine), tuned = model.autotune?.[engine] ?? {}, options = model.engineOptions?.[engine] ?? {};
@@ -93,15 +100,23 @@ export function tuningCandidates(model, args, engineManager, recommendEngine) {
     resident_budget_gib: model.resident_budget_gib ?? 14,
     ...(model.kv_resident !== undefined ? { kv_resident: model.kv_resident } : {}), ram_reserve_mib: model.ram_reserve_mib ?? 0,
     checkpoint_pool_mib: Math.max(256, model.checkpoint_pool_mib ?? 256), kv_pool: basaltKvFloor(base.context, model.kv_pool ?? 16384),
+    ...Object.fromEntries(['prefill_cpu_share', 'pool_workers', 'pool_affinity', 'mtp_window', 'ple_inflight', 'adapt_swaps'].filter(key => model[key] !== undefined).map(key => [key, model[key]])),
     vram_reserve_mib: Math.max(256, model.vram_reserve_mib || 512), ...base.values };
   if (['llama.cpp', 'ollama', 'koboldcpp', 'powerinfer'].includes(engine)) base.threads ??= config.threads ?? 4;
   if (['llama.cpp', 'ollama'].includes(engine)) base.batch ??= config.batch ?? 512;
   if (engine === 'llama.cpp') { base.ubatch ??= config.ubatch ?? 128; base.flashAttention ??= 'auto'; base.cacheK ??= 'f16'; base.cacheV ??= 'f16'; base.vramReserve ??= 512; base.mmap ??= true; }
-  // Keep the tested/saved KV precision at or above the requested 8-bit floor.
+  // Respect the requested KV floor (eight bits by default).
   // Engine names differ: Basalt uses int8, Strata uses fp8, llama.cpp uses q8_0.
   // Keep the current setting as the baseline when it already meets the floor.
   let kvFloorApplied = false;
-  if (isBasaltFamily(engine) && !['int8', 'fp16'].includes(base.values.kv)) { base.values.kv = 'int8'; kvFloorApplied = true; }
+  // Eight bits remains the default. A model can explicitly opt into NVFP4
+  // after the user accepts lower KV precision; never change weight precision.
+  if (isBasaltFamily(engine)) {
+    base.values.kv = requested.values?.kv ?? requested.kv ?? base.values.kv;
+    delete base.kv;
+  }
+  const basaltKvPrecisions = (args.kvMinimumBits ?? model.autotune_kv_min_bits) === 4 ? ['nvfp4', 'int8', 'fp16'] : ['int8', 'fp16'];
+  if (isBasaltFamily(engine) && !basaltKvPrecisions.includes(base.values.kv)) { base.values.kv = 'int8'; kvFloorApplied = true; }
   if (engine === 'strata' && !['fp8', 'int8', 'fp16'].includes(base.kv)) { base.kv = 'fp8'; kvFloorApplied = true; }
   if (engine === 'llama.cpp') {
     for (const key of ['cacheK', 'cacheV']) if (!['q8_0', 'f16'].includes(base[key])) { base[key] = 'q8_0'; kvFloorApplied = true; }
@@ -111,6 +126,10 @@ export function tuningCandidates(model, args, engineManager, recommendEngine) {
   const add = (patch, label) => {
     const candidate = { ...base, ...patch, values: { ...base.values, ...(patch.values ?? {}) }, label };
     if (isBasaltFamily(engine) && Number(candidate.values.vram_reserve_mib) < 256) return;
+    // A QSA streaming window cannot resolve below its native 20,480-cell floor.
+    // Keep the user's baseline intact, but never spend a trial on these known-invalid windows.
+    if (isBasaltFamily(engine) && model.architecture === 'qwen4exp' && Number(candidate.values.kv_resident) > 0
+        && Number(candidate.values.kv_resident) < Math.min(20480, base.context)) return;
     if (candidate.ubatch > candidate.batch && candidate.batch) return;
     const key = candidateKey(candidate);
     if (!seen.has(key)) { seen.add(key); candidates.push(candidate); }
@@ -127,19 +146,22 @@ export function tuningCandidates(model, args, engineManager, recommendEngine) {
     .map(mode => [{ values: { drafting: mode } }, mode]), '草稿预测模式');
   const strataDraftAxis = pairedAxis(unique([4, 8, 16]).filter(spec => spec <= base.context)
     .map(spec => [{ drafting: 'mtp', spec }, `${spec} 词元`]), 'MTP 草稿');
-  const kvPrecisionAxis = isBasaltFamily(engine) ? axis('kv', ['int8', 'fp16'], 'KV 缓存精度', true)
+  const kvPrecisionAxis = isBasaltFamily(engine) ? axis('kv', basaltKvPrecisions, 'KV 缓存精度', true)
     : engine === 'strata' ? axis('kv', ['fp8', 'int8', 'fp16'], 'KV 缓存精度')
       : engine === 'llama.cpp' ? pairedAxis(['f16', 'q8_0'].map(value => [{ cacheK: value, cacheV: value }, `K/V 缓存 ${value}`]), 'KV 缓存精度') : [];
   let axes;
   if ((isBasaltFamily(engine) || engine === 'strata')) {
     const nested = isBasaltFamily(engine);
     // Sample the full range early; linear truncation used to test only tiny prefill sizes.
-    axes = [axis('prefill', unique([...around(base.values?.prefill ?? base.prefill, depth === 'extreme' ? [.25, .375, .5, .625, .75, .875, 1.125, 1.25, 1.5, 1.75, 2, 3, 4] : [.5, .75, 1.25, 1.5, 2], [128, base.context]), 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 16384, 32768, 65536]).filter(n => n <= base.context), '预填充批量', nested),
-      axis('spec', (model.drafting_default === false || (base.drafting === 'off' && !draftingAvailable) || base.values?.drafting === 'off') ? [] : unique([0, ...around(base.values?.spec ?? base.spec, depth === 'extreme' ? [.25, .5, .75, 1.25, 1.5, 2, 3, 4] : [.5, .75, 1.25, 1.5, 2], [1, 64]), 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64]), '推测词元', nested),
+    axes = [axis('prefill', unique([...(nested && depth === 'normal' ? [2048, 4096, 1024] : []), ...around(base.values?.prefill ?? base.prefill, depth === 'extreme' ? [.25, .375, .5, .625, .75, .875, 1.125, 1.25, 1.5, 1.75, 2, 3, 4] : [.5, .75, 1.25, 1.5, 2], [128, base.context]), 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192, 16384, 32768, 65536]).filter(n => n <= base.context), '预填充批量', nested),
+      axis('spec', (model.drafting_default === false || (base.drafting === 'off' && !draftingAvailable) || base.values?.drafting === 'off') ? [] : unique([...(nested && depth === 'normal' ? [4, 8, 12] : []), 0, ...around(base.values?.spec ?? base.spec, depth === 'extreme' ? [.25, .5, .75, 1.25, 1.5, 2, 3, 4] : [.5, .75, 1.25, 1.5, 2], [1, 64]), 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64]), '推测词元', nested),
       axis(nested ? 'vram_reserve_mib' : 'vramReserve', unique([0, ...around(nested ? base.values?.vram_reserve_mib : base.vramReserve, depth === 'extreme' ? [.25, .5, .75, 1.25, 1.5, 2, 3, 4] : [.5, 1.5, 2], [0, 131072]), 128, 256, 384, 512, 768, 1024, 1536, 2048, 4096]), '预留显存 MiB', nested),
-      nested ? axis('resident_budget_gib', unique([1, 2, 4, 8, 12, 14, 16, 20, 24, 32, ...around(base.values.resident_budget_gib, depth === 'extreme' ? [.5, .75, 1.25, 1.5, 2, 3, 4] : [.75, 1.5, 2], [1, 1024])]), '专家缓存 GiB', true)
+      nested ? axis('resident_budget_gib', unique([...around(base.values.resident_budget_gib, [1.125, .875], [1, 1024]), 1, 2, 4, 8, 12, 14, 16, 20, 24, 32, ...around(base.values.resident_budget_gib, depth === 'extreme' ? [.5, .75, 1.25, 1.5, 2, 3, 4] : [.75, 1.5, 2], [1, 1024])]), '专家缓存 GiB', true)
         : axis('kvResident', unique([0, ...around(base.kvResident, depth === 'extreme' ? [.25, .5, .75, 1.25, 1.5, 2, 3, 4] : [.5, 1.5, 2], [0, base.context]), Math.min(1024, base.context), Math.min(4096, base.context), Math.min(16384, base.context), Math.min(65536, base.context), Math.min(262144, base.context)]), '常驻 KV 词元'),
-      ...(nested ? [axis('kv_resident', unique([0, ...around(base.values.kv_resident ?? Math.min(8192, base.context), depth === 'extreme' ? [.25, .5, .75, 1.25, 1.5, 2, 3, 4] : [.5, 1.5, 2], [0, base.context]), 1024, 4096, 8192, 16384, 32768, 65536, 131072]), '常驻 KV 词元', true),
+      ...(nested ? [axis('prefill_cpu_share', unique([0, .3, .6, 1, base.values.prefill_cpu_share]), '预填充 CPU 比例', true),
+        axis('pool_workers', unique([Math.max(1, Math.floor(availableParallelism() / 2)), availableParallelism(), 1, 4, 8, base.values.pool_workers]), 'CPU 专家线程', true),
+        axis('kv_resident', unique(model.architecture === 'qwen4exp' ? [0, 20480, 32768, 65536, 131072, base.context]
+          : [0, ...around(base.values.kv_resident ?? Math.min(32768, base.context), depth === 'extreme' ? [.25, .5, .75, 1.25, 1.5, 2, 3, 4] : [.5, 1.5, 2], [0, base.context]), 1024, 4096, 8192, 16384, 20480, 32768, 65536, 131072]).filter(n => n <= base.context), '常驻 KV 词元', true),
         axis('ram_reserve_mib', unique([0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, ...around(base.values.ram_reserve_mib, depth === 'extreme' ? [.5, 1.25, 1.5, 2, 3] : [.5, 1.5, 2], [0, 131072])]), '系统内存预留 MiB', true),
         axis('checkpoint_pool_mib', unique([Math.max(256, base.values.checkpoint_pool_mib), 512, 768, 1024, 2048, 4096, 8192, ...around(base.values.checkpoint_pool_mib, depth === 'extreme' ? [1.25, 1.5, 2, 3] : [1.5, 2], [256, 8192])]), '检查点缓存 MiB', true)] : []),
       ...(nested && model.drafting_default !== false && basaltDraftAxis.length ? [basaltDraftAxis] : []),
@@ -236,7 +258,9 @@ export function refineCandidates(candidates, results, start, width = 3) {
     pool.push({ ...baseline, ...a, ...b, values: { ...baseline.values, ...a.values, ...b.values }, label: `组合细搜：${ranked[i].label} + ${ranked[j].label}` });
   }
   let index = start;
-  for (const item of [...pool, ...candidates.slice(start)]) {
+  const tail = candidates.slice(start);
+  const precision = tail.filter(row => row.label.startsWith('KV 缓存精度'));
+  for (const item of [...precision, ...pool, ...tail]) {
     if (index >= candidates.length) break;
     const key = candidateKey(item);
     if (!seen.has(key) && !(item.ubatch > item.batch)) { candidates[index++] = item; seen.add(key); }
@@ -303,9 +327,22 @@ export function comparisonDecision(candidate, baseline, minimumGain = .03) {
     const spread = Math.max(measurement.prefillMad || 0, measurement.outputMad || 0);
     return repeats > 1 ? spread / Math.sqrt(repeats) : spread;
   };
-  const requiredGain = Math.max(minimumGain, 2 * Math.max(uncertainty(candidate), uncertainty(baseline)));
+  // Use the spread of the same balanced metric we are comparing. Pair repeats
+  // within each workload so that common warm-up drift is not counted twice.
+  const spreads = (baseline.profileStats ?? []).map(({ profile }) => {
+    const a = (baseline.samples ?? []).filter(x => x.profile === profile);
+    const b = (candidate.samples ?? []).filter(x => x.profile === profile);
+    if (a.length < 2 || a.length !== b.length) return NaN;
+    const ratios = a.map((x, i) => Math.log(throughputScore(b[i]) / throughputScore(x)));
+    if (!ratios.every(Number.isFinite)) return NaN;
+    const center = median(ratios);
+    return median(ratios.map(r => Math.abs(r - center))) / Math.sqrt(a.length);
+  });
+  const noise = spreads.length && spreads.every(Number.isFinite) ? Math.hypot(...spreads) / spreads.length
+    : Math.max(uncertainty(candidate), uncertainty(baseline));
+  const requiredGain = Math.max(minimumGain, 2 * noise);
   const score = balancedScore(candidate, baseline), gain = score / 100 - 1;
-  if (!noThroughputRegression(candidate, baseline)) return { accepted: false, gain, requiredGain, reason: '某类提示词的预填充或输出回退超过 2%，未采用' };
+  if (!noThroughputRegression(candidate, baseline)) return { accepted: false, gain, requiredGain, reason: '整体速度回退超过 2% 或单类提示词回退超过 5%，未采用' };
   if (gain < requiredGain) return { accepted: false, gain, requiredGain,
     reason: `综合提速 ${(gain * 100).toFixed(1)}%，未达到本批复测要求 ${(requiredGain * 100).toFixed(1)}%（含测速波动）` };
   return { accepted: true, gain, score, requiredGain, reason: `综合评分 ${score.toFixed(1)}（基准 100，预填充与输出各占 50%），复测提速 ${(gain * 100).toFixed(1)}%，通过波动与回退检查` };
@@ -315,7 +352,7 @@ export function noThroughputRegression(candidate, baseline) {
   if (!(throughputScore(candidate) > 0 && throughputScore(baseline) > 0)) return false;
   for (const before of baseline.profileStats ?? []) {
     const after = candidate.profileStats?.find(item => item.profile === before.profile);
-    if (!after || after.prefillTps < before.prefillTps * .98 || after.outputTps < before.outputTps * .98) return false;
+    if (!after || !(after.prefillTps >= before.prefillTps * .95 && after.outputTps >= before.outputTps * .95)) return false;
   }
   return candidate.prefillTps >= baseline.prefillTps * .98 && candidate.outputTps >= baseline.outputTps * .98;
 }

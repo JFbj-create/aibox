@@ -1,9 +1,9 @@
 {
   "name": "strata-desktop",
-  "productName": "Basalt",
-  "version": "0.2.46",
+  "productName": "aibox",
+  "version": "0.2.47",
   "private": true,
-  "description": "Basalt desktop client based on Strata, powered by the Basalt inference engine.",
+  "description": "aibox desktop client based on Strata, powered by the Basalt inference engine.",
   "scripts": {
     "build:ui": "npm --prefix ../host run build",
     "typecheck:ui": "npm --prefix ../host run typecheck",

@@ -93,7 +93,7 @@ try {
   }
   if($taskMissing.Count){throw ('Pinned online definitions required in -OnlineComponentsFile: '+($taskMissing -join ', '))}
   $taskManifest.networkPolicy='仅预装 Basalt/Strata/llama 三核心；Python/pip 与 PowerInfer 为默认不勾选的离线可选资源，其余组件选中后联网获取。'
-  $taskManifest.maxInstallerBytes=900000000
+  $taskManifest.maxInstallerBytes=990000000
   [IO.File]::WriteAllText((Join-Path $taskStage 'compact-components.json'),($taskManifest | ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
   foreach($name in @('ToolInventory.psm1','Get-ToolInventory.ps1','Install-SelectedComponents.ps1')) {
     # Windows PowerShell 5.1 treats BOM-less files as the local ANSI encoding.

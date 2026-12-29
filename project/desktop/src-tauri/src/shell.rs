@@ -168,16 +168,16 @@ pub fn clean_text(text: &str, max: usize) -> String {
 /// The tray menu: (open, quit, tooltip), in the app's language.
 pub fn tray_labels(language: &str) -> (&'static str, &'static str, &'static str) {
     match language {
-        "zh" => ("打开 Strata", "退出 Strata", "Strata"),
-        "ja" => ("Strata を開く", "Strata を終了", "Strata"),
-        "de" => ("Strata öffnen", "Strata beenden", "Strata"),
-        "fr" => ("Ouvrir Strata", "Quitter Strata", "Strata"),
-        "es" => ("Abrir Strata", "Salir de Strata", "Strata"),
-        "ru" => ("Открыть Strata", "Выйти из Strata", "Strata"),
-        "pt" => ("Abrir o Strata", "Sair do Strata", "Strata"),
-        "ko" => ("Strata 열기", "Strata 종료", "Strata"),
-        "he" => ("פתיחת Strata", "יציאה מ-Strata", "Strata"),
-        _ => ("Open Strata", "Quit Strata", "Strata"),
+        "zh" => ("打开 aibox", "退出 aibox", "aibox"),
+        "ja" => ("aibox を開く", "aibox を終了", "aibox"),
+        "de" => ("aibox öffnen", "aibox beenden", "aibox"),
+        "fr" => ("Ouvrir aibox", "Quitter aibox", "aibox"),
+        "es" => ("Abrir aibox", "Salir de aibox", "aibox"),
+        "ru" => ("Открыть aibox", "Выйти из aibox", "aibox"),
+        "pt" => ("Abrir o aibox", "Sair do aibox", "aibox"),
+        "ko" => ("aibox 열기", "aibox 종료", "aibox"),
+        "he" => ("פתיחת aibox", "יציאה מ-aibox", "aibox"),
+        _ => ("Open aibox", "Quit aibox", "aibox"),
     }
 }
 
@@ -315,7 +315,7 @@ pub fn macos_launchagent_plist(exe: &str) -> String {
 }
 
 pub fn linux_desktop_entry(exe: &str) -> String {
-    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+    format!("[Desktop Entry]\nType=Application\nName=aibox\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
 }
 
 /// Register or unregister Strata to start when the user logs in.

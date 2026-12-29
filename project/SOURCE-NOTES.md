@@ -14,6 +14,8 @@ Basalt 客户端使用 Strata v0.2.34 的 React 前端、Node App Host 和 Tauri
 
 模型包、用户配置、聊天、API 密钥、日志、签名私钥和本机构建缓存均不纳入源码发布。运行组件通过独立的、固定哈希的发布附件获取。
 
+本机 GPU / RAM KV 修复的原生源码位于 `F:/balast/work/converter-sources/basalt-0.11.0`，变更文件、MIT 许可与补丁归档在 `F:/balast/原生KV调度源码`。这是单卡 Qwen 专家架构的本地扩展；其他架构和后端保留各自的原生调度。只有运行中的原生引擎明确报告 `kv_paging=1`，客户端才显示活跃 GPU / RAM 放置。选择 1M 不等同于已完成 1M 性能验收；实际通过范围和构建散列以 `F:/balast/work/performance-recovery` 的记录为准。
+
 0.2.36 修复了被固定错误占位的本地文件扫描，添加 .basalt 与 .gguf 元数据识别、分卷检查、模型库注册和逐模型参数编辑。GGUF 需要先转换为 .basalt 才能由 Basalt 引擎加载。本次还恢复调优路由，并重制网页和 Windows 图标。
 
 仓库初始化提交 `24242b23d3a43f30e751e629b078d9f5dc8ab2f8` 的历史已保留，其中的 CC0 1.0 文本另存为 `LICENSE-REPOSITORY-INITIAL.txt`。Strata 源码的 MIT 许可证和版权声明继续保存在 `LICENSE` 与 `LICENSE-Strata.txt`。
@@ -25,3 +27,17 @@ Basalt 客户端使用 Strata v0.2.34 的 React 前端、Node App Host 和 Tauri
 0.2.38 固定 SwiftFetch 提交 1088e2cbc4a7ea6721bdb192b69c83ff0ad10e5c 并从源码构建。补丁保留手动并发设置并将默认设为 128，来源及二进制摘要见 swiftfetch-manifest.json。模型市场、引擎与客户端更新下载接入此内核，Tauri 更新签名验证保持使用原库。增加中文逐模型选项与上下文预设，自动识别同目录附件和已有 Strata 准备配置。
 
 2026-12-25：GGUF → Basalt 转换使用 jesdga95/basalt v0.11.0 官方 Python 源码，保留 engines/converters/basalt/LICENSE；来源、源码归档 SHA-256 与逐文件摘要见 engines/converters/basalt-source.json。Strata 使用已有 Niko1221/Strata v0.2.41 的官方工具生成引擎准备包；这不等同于原生 .strata 单文件重新量化。
+
+本轮 KV 增长与图片工作区修复记录：`F:/balast/work/kv-continuation-repair`。原生修改包含保留数据的 GPU/RAM 双向迁移、按层和数组分配 GPU 页、按实际缺口回收私有专家 RAM，以及保留 CUDA 失败原因。完整百万词元测试是否通过以该目录报告为准，不能以容量估算或分配成功替代。
+
+本轮按实际 360K 索引表分配失败日志修复，记录：`F:/balast/work/kv-admission-repair`。包含真实回收索引表显存、保留自动预填充空间、避免 RAM 分段过量回收及延迟空闲磁盘快照。此次未重跑百万上下文压力测试。
+
+继续修复长上下文共享回收和迁移开销，记录：`F:/balast/work/kv-steady-repair`。包含多会话共享 RAM 的读者互斥回收、按运行会话预留显存、KV 批量迁移和索引表必需空间恢复。此次未重跑百万上下文压力测试。
+
+计算图及草稿环形缓存分配补齐分层 KV 回收；先使用普通专家缓存余量，仅在保护预填充工作区或其他会话需要时迁移 KV。记录：`F:/balast/work/kv-final-repair`。本构建未做长上下文吞吐压力测试。
+
+长上下文：索引表与计算图显存回收、KV 热页调度、按设备容量选择原生分层；自动调优新增 NVFP4 精度下限、配对评分及复测失败隔离。记录：F:/balast/work/kv-tune-adaptive。未做长上下文吞吐压测。
+
+## aibox 0.2.47
+
+2026-12-29：客户端从 Basalt 更名为 aibox；保留 Strata 上游 MIT 归属与已记录的来源提交。Basalt、Strata 等推理引擎名称保持其上游名称。BasaltLauncher 用户数据目录、local.basalt.launcher 应用标识、安装标记与内部协议继续兼容旧版。仓库改为 JFbj-create/aibox。本次安装器通过哈希固定的覆盖层携带现有原生 GPU 优先 KV 分页构建，二进制 SHA-256 为 9e3eb64625e643db0a48bcd3f29fa9a2523f1aa992e73aefccd53784eb3081c4；源码归档中的 native/basalt-0.11.0 对应现有本地源码，不代表已完成所有设备的原生推理性能验证。

@@ -1,11 +1,11 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, symlinkSync } from 'node:fs';
 import { mkdir, rm, rename, copyFile } from 'node:fs/promises';
-import { dirname, join, resolve, isAbsolute } from 'node:path';
+import { dirname, join, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { downloadVerified, extract, installEngine as installBasalt, compareVersions } from './basalt-updates.mjs';
+import { downloadVerified, extract, installEngine as installBasalt, compareEngineVersions, updateDecision, engineAsset } from './basalt-updates.mjs';
 import { OPTIONAL_ENGINES, isBasaltFamily, kvCapability, engineHardwareIssue } from './basalt-engine-catalog.mjs';
 import { optionalEngineLauncher, prepareOptionalEngine, installSourceEngine } from './basalt-optional-engines.mjs';
 import { getDownloadEngine } from './basalt-transfer.mjs';
@@ -205,24 +205,7 @@ export const ENGINE_DEFINITIONS = [
   }
 ];
 export const engineDefinition = id => { const def = ENGINE_DEFINITIONS.find(e => e.id === id); if (!def) throw new Error('请选择支持的推理引擎。'); return def; };
-export function compareEngineVersions(left, right) {
-  const build = value => /^b(\d+)$/.exec(value || '');
-  if (build(left) && build(right)) return Math.sign(Number(build(left)[1]) - Number(build(right)[1]));
-  const parse = value => /(?:^v?|@)(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?$/.exec(String(value || ''));
-  const a = parse(left), b = parse(right);
-  if (!a || !b) return null;
-  for (let n = 1; n <= 3; n++) if (+a[n] !== +b[n]) return Math.sign(+a[n] - +b[n]);
-  if (a[4] === b[4]) return 0;
-  if (!a[4] || !b[4]) return !a[4] ? 1 : -1;
-  const x = a[4].split('.'), y = b[4].split('.');
-  for (let n = 0; n < Math.max(x.length, y.length); n++) {
-    if (x[n] === y[n]) continue;
-    if (x[n] === undefined || y[n] === undefined) return x[n] === undefined ? -1 : 1;
-    const numeric = /^\d+$/.test(x[n]) && /^\d+$/.test(y[n]);
-    return numeric ? Math.sign(+x[n] - +y[n]) : x[n] < y[n] ? -1 : 1;
-  }
-  return 0;
-}
+export { compareEngineVersions };
 export function describeEngineError(error) {
   const code = error?.cause?.code || error?.code || '';
   if (/timeout|timed out|aborted|TimeoutError/i.test(`${error?.name} ${error?.message} ${code}`)) return updateCheckError(error);
@@ -278,7 +261,7 @@ export async function verifyEngineOptions(id, program, config, runExecutable = e
   await runExecutable(program, ['--version'], { cwd: dirname(program), windowsHide: true, timeout: 30000, maxBuffer: 1024 ** 2 });
   const help = await runExecutable(program, id === 'seppia' ? ['serve', '--help'] : ['--help'], { cwd: dirname(program), windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 ** 2 });
   const text = String(help.stdout || '') + String(help.stderr || '');
-  const required = id === 'seppia' ? ['--ctx', '--host', '--port', '--model-id', '--kv-grow', '--kv-host-budget'] : id === 'llama.cpp' ? ['--model', '--ctx-size', '--n-gpu-layers', '--parallel', '--host', '--port', '--alias', '--jinja', ...(config.threads ? ['--threads'] : []), ...(config.batch ? ['--batch-size'] : [])] : id === 'koboldcpp' ? ['--model', '--contextsize', '--gpulayers', '--host', '--port', '--quiet', '--parallelrequests', ...(config.threads ? ['--threads'] : [])] : id === 'ollama' ? ['serve', 'create'] : [];
+  const required = id === 'seppia' ? ['--ctx', '--host', '--port', '--model-id', '--kv-grow', '--kv-host-budget'] : id === 'llama.cpp' ? ['--model', '--ctx-size', '--n-gpu-layers', '--parallel', '--host', '--port', '--alias', '--jinja', ...(config.threads ? ['--threads'] : []), ...(config.batch ? ['--batch-size'] : [])] : id === 'koboldcpp' ? ['--model', '--contextsize', '--gpulayers', '--host', '--port', '--quiet', ...(text.includes('--contbatch') ? ['--contbatch'] : ['--parallelrequests']), ...(config.threads ? ['--threads'] : [])] : id === 'ollama' ? ['serve', 'create'] : [];
   const missing = required.filter(flag => !text.includes(flag));
   if (missing.length) throw new Error(`新引擎缺少当前加载选项 ${missing.join('、')}，已保留原引擎和参数。`);
 }
@@ -289,11 +272,17 @@ export function buildEngineArgs(id, model, options, port, config = {}) {
   const context = options.context ?? model.max_context ?? 8192, vision = ['yes', 'on', 'gpu', 'cpu'].includes(options.vision ?? (model.vision_default ? 'yes' : 'no'));
   const parallel = Math.max(1, Math.min(6, Number(options.parallel ?? model.max_running) || 1));
   const mmproj = options.mmproj || model.companions?.mmproj, ple = options.ple || model.companions?.ple, mtp = options.mtpPath || model.companions?.mtp;
+  const caps = options.serverCaps;
   const layers = options.gpuLayers ?? config.gpuLayers ?? 'auto';
   if (id === 'seppia') return ['serve', model.path, '--host', '127.0.0.1', '--port', String(port), '--model-id', model.alias, '--ctx', String(context), '--kv-grow', 'on', '--kv-host-budget', 'auto', '--quant', 'kv=int8', '--vision', vision ? 'on' : 'off', ...(config.prefill ? ['--prefill-chunk', String(config.prefill)] : [])];
   if (id === 'ollama') return ['serve'];
   if (id === 'koboldcpp') {
-    const args = ['--model', model.path, '--host', '127.0.0.1', '--port', String(port), '--contextsize', String(context), '--quiet', '--contbatch', String(parallel)];
+    const args = ['--model', model.path, '--host', '127.0.0.1', '--port', String(port), '--contextsize', String(context), '--quiet'];
+    if (!caps || caps.contbatch) args.push('--contbatch', String(parallel));
+    else if (caps.parallelRequests && parallel > 1) {
+      args.push('--parallelrequests');
+      if (caps.parallelCount) args.push(String(parallel));
+    }
     if (layers !== 'auto') args.push('--gpulayers', String(layers)); else args.push('--autofit');
     if (layers === 0 || options.hardwareBackend === 'cpu') args.push('--usecpu');
     else if (options.hardwareBackend === 'cuda') args.push('--usecuda');
@@ -303,12 +292,15 @@ export function buildEngineArgs(id, model, options, port, config = {}) {
     return args;
   }
   const args = ['--model', model.path, '--host', '127.0.0.1', '--port', String(port), '--alias', model.alias, '--ctx-size', String(context), '--parallel', String(parallel), '--n-gpu-layers', String(layers)];
-  if (id === 'llama.cpp') args.push('--jinja', '--metrics');
+  if (id === 'llama.cpp') { args.push('--jinja'); if (!caps || caps.metrics) args.push('--metrics'); }
   if (vision && mmproj) args.push('--mmproj', mmproj);
   if (config.threads) args.push('--threads', String(config.threads));
   if (config.batch) args.push('--batch-size', String(config.batch));
   if (id === 'llama.cpp') {
-    if (layers === 'auto') args.push('--fit', 'on', '--fit-target', String(options.vramReserve ?? config.vramReserve ?? 512));
+    if (layers === 'auto' && (!caps || caps.fit)) {
+      args.push('--fit', 'on');
+      if (!caps || caps.target) args.push('--fit-target', String(options.vramReserve ?? config.vramReserve ?? 512));
+    }
     if (!config.batch) args.push('--batch-size', String(options.batch ?? 512));
     if (!config.ubatch) args.push('--ubatch-size', String(options.ubatch ?? 128));
     if (config.ubatch) args.push('--ubatch-size', String(config.ubatch));
@@ -331,29 +323,57 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
   const file = join(directory, 'engines.json'); let saved = {};
   try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch {}
   saved.configs ??= {}; saved.defaultEngine ??= 'llama.cpp';
+  const checks = new Map(), probes = new Map(), versions = new Map();
   const reports = new Map(), jobs = new Map(), aborts = new Map(), serviceStatus = new Map();
+  // Earlier update jobs replaced the packaged paging build with an unmodified
+  // copy of the same release. Only repair that managed, same-version selection.
+  // A newer release or a user-specified executable always takes precedence.
+  const adaptive = (() => {
+    try {
+      const folder = join(bundledRoot, 'basalt');
+      const manifest = JSON.parse(readFileSync(join(folder, 'gpu-first-build.json'), 'utf8'));
+      if (!/^basalt-kv-adaptive-[a-f0-9]+\.exe$/i.test(manifest.binary)) return null;
+      const path = join(folder, 'bin', manifest.binary);
+      if (JSON.parse(readFileSync(path + '.kv.json', 'utf8')).gpuFirstPaging !== 1 || !existsSync(path)) return null;
+      return { path, version: manifest.version };
+    } catch { return null; }
+  })();
+  const preferPaging = c => adaptive && compareEngineVersions(c.version, adaptive.version) === 0
+    && resolve(c.executable || '.').toLowerCase().startsWith(resolve(directory, 'packages', 'basalt').toLowerCase() + sep)
+    && /[\\/]basalt\.exe$/i.test(c.executable) && !existsSync(c.executable + '.kv.json');
   const persist = () => { writeFileSync(file + '.tmp', JSON.stringify(saved, null, 2)); renameSync(file + '.tmp', file); changed(); };
   function executable(id) {
     const def = engineDefinition(id), config = saved.configs[id] ?? {};
     if (def.service && !def.installableService) return null;
+    if (id === 'basalt' && preferPaging(config)) return adaptive.path;
     if (config.executable && existsSync(config.executable)) return config.executable;
+    if (id === 'strata' && config.variant === 'q4_lite') {
+      const names = ['strata.exe', 'strata-q4-lite.exe'];
+      return findProgram(join(directory, 'packages', 'strata-q4-lite'), names)
+        || findProgram(join(process.env.LOCALAPPDATA || '', 'Strata', 'components', 'shapes', 'q4_lite', 'engine'), names);
+    }
     try {
       const components = JSON.parse(readFileSync(join(bundledRoot, 'installed-components.json'), 'utf8').replace(/^\uFEFF/, ''));
       const selected = id === 'llama.cpp' ? components[`llama-${selectedBackend()}`] : components[id];
       if (typeof selected === 'string' && existsSync(selected) && statSync(selected).isFile()) return selected;
     } catch {}
-    if (id === 'basalt') { const old = legacyEngine(); if (old && existsSync(old)) return old; }
-    const names = id === 'strata' ? ['strata.exe', 'strata-server.exe', 'strata-q4-lite.exe'] : [def.program];
-    if (id === 'strata' && config.variant === 'q4_lite') {
-      const local = findProgram(join(directory, 'packages', 'strata-q4-lite'), ['strata.exe', 'strata-q4-lite.exe']);
-      const existing = findProgram(join(process.env.LOCALAPPDATA || '', 'Strata', 'components', 'shapes', 'q4_lite', 'engine'), ['strata.exe', 'strata-q4-lite.exe']);
-      if (local || existing) return local || existing;
-      return null;
+    if (id === 'basalt') {
+      const old = legacyEngine();
+      if (adaptive && (!old || resolve(old) === resolve(bundledRoot, 'basalt', 'bin', 'basalt.exe'))) return adaptive.path;
+      if (old && existsSync(old)) return old;
     }
+    const names = id === 'strata' ? ['strata.exe', 'strata-server.exe', 'strata-q4-lite.exe'] : [def.program];
     if (id === 'llama.cpp') {
       const backend = selectedBackend();
       const selected = [join(directory, 'packages', id, backend), join(bundledRoot, id, backend)].map(root => findProgram(root, names)).find(Boolean);
       if (selected) return selected;
+      // The compact edition ships CPU at llama.cpp/llama-server.exe,
+      // alongside the CUDA and Vulkan subdirectories, not in cpu/.
+      if (backend === 'cpu') {
+        const cpu = join(bundledRoot, id, def.program);
+        try { if (statSync(cpu).isFile()) return cpu; } catch {}
+      }
+      if (saved.configs[id]?.backend && saved.configs[id].backend !== 'auto') return null;
     }
     const local = findProgram(join(directory, 'packages', id), names); if (local) return local;
     const bundled = findProgram(join(bundledRoot, id), names); if (bundled) return bundled;
@@ -362,8 +382,7 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
     for (const dir of (process.env.PATH || '').split(';')) candidates.push(join(dir, def.program));
     return candidates.find(p => existsSync(p) && statSync(p).isFile()) ?? null;
   }
-  function selectedBackend() {
-    const explicit = saved.configs['llama.cpp']?.backend;
+  function selectedBackend(explicit = saved.configs['llama.cpp']?.backend) {
     if (explicit && explicit !== 'auto') return explicit;
     const cards = hardwareProbe();
     if (cards.some(card => /nvidia|cuda/i.test(`${card.vendor || ''} ${card.name || ''} ${card.backend || ''}`))) return 'cuda13';
@@ -383,15 +402,41 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
       }
     }
     const text = candidates.join('\\');
+    const managed = text.match(/(?:^|[\\/])(v?\d+\.\d+\.\d+(?:-(?:ada|poly)\.\d+)?|b\d+)-[a-f\d]{8}(?:[\\/]|$)/i);
+    if (managed) return managed[1];
     return text.match(/(?:^|[\\/])v(\d+\.\d+\.\d+)(?:[-\\/]|$)/i)?.[1]
-      || text.match(/(?:^|[\\/])b(\d+)(?:[-\\/]|$)/i)?.[0]?.replace(/.*b/i, 'b')
+      || text.match(/(?:^|[\\/])(b\d+)(?:[-\\/]|$)/i)?.[1]
       || null;
+  }
+  // Some bundled programs have no manifest. Probe only during an explicit
+  // update check, never on each status refresh or while rendering the list.
+  const fingerprint = path => {
+    try { const s = statSync(path); return path + ':' + s.size + ':' + s.mtimeMs; } catch { return ''; }
+  };
+  async function localVersion(row) {
+    const id = row.id, path = row.config.executable;
+    if (!path || !row.installed || !['llama.cpp', 'basalt', 'ollama'].includes(id)) return row.version;
+    if (id === 'llama.cpp' ? /^b\d+$/i.test(row.version) : compareEngineVersions(row.version, row.version) === 0) return row.version;
+    const key = fingerprint(path);
+    if (!key) return null;
+    if (!probes.has(key)) probes.set(key, (async () => {
+      try {
+        const result = await runExecutable(path, ['--version'], { cwd: dirname(path), windowsHide: true, timeout: 8000, maxBuffer: 65536 });
+        const text = [result.stdout, result.stderr].join('\n');
+        const build = /(?:\bbuild\s+|^version:\s*)([1-9]\d*)(?=[,\s)]|$)/im.exec(text)?.[1];
+        const version = id === 'llama.cpp' ? (build ? 'b' + build : null)
+          : /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?=\s|$)/m.exec(text)?.[1];
+        if (version && fingerprint(path) === key) versions.set(key, version);
+        return version || null;
+      } catch { return null; }
+    })().finally(() => probes.delete(key)));
+    return probes.get(key);
   }
   function state() {
     let manifest = {}; try { manifest = JSON.parse(readFileSync(join(bundledRoot, 'manifest.json'), 'utf8')).engines || {}; } catch {}
     return { defaultEngine: saved.defaultEngine, engines: ENGINE_DEFINITIONS.map(def => {
       const path = executable(def.id), { apiKey, ...c } = config(def.id);
-      const bundled = !!path && resolve(path).toLowerCase().startsWith(resolve(bundledRoot).toLowerCase());
+      const bundled = !!path && resolve(path).toLowerCase().startsWith(resolve(bundledRoot).toLowerCase() + sep);
       const item = manifest[def.id], auxiliary = item?.sourceArchive && existsSync(join(bundledRoot, item.sourceArchive)) || item?.cli && existsSync(join(bundledRoot, item.cli));
       const backends = def.backends ?? ({
         ktransformers: ['CUDA', 'CPU/GPU 异构', '服务 API'], sglang: ['CUDA', '前缀缓存', '服务 API'], exllamav3: ['CUDA', 'EXL3', '服务 API'],
@@ -401,19 +446,47 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
       const service = def.service ? serviceStatus.get(def.id) || { state: 'unchecked', message: '尚未检测，需要先部署并启动服务。' } : null;
       const hardwareIssue = engineHardwareIssue(def, hardwareProbe());
       const compatibility = hardwareIssue || (service ? (service.state === 'ready' ? '服务已响应，接口兼容' : '等待外部服务检测') : path ? `Windows 包已适配${def.id === 'llama.cpp' ? ` · 当前后端 ${selectedBackend()}` : ''}` : '等待安装 Windows 包');
-      return { ...def, kvCapability: kvCapability(def.id), hardwareIssue, installable: !def.service || !!def.installableService, backends, backend: def.id === 'llama.cpp' ? selectedBackend() : null, compatibility, ...(auxiliary ? { packageStatus: item.kind, notice: item.notice } : {}), ...(service ? { serviceStatus: service } : {}), config: { ...c, hasApiKey: !!apiKey, executable: path || c.executable || '' }, installed: !!(path || (def.service && service?.state === 'ready')), bundled, version: c.version || readComponentVersion(path) || (bundled ? readBundledVersion(def.id) : null) || discoveredVersion(path), update: reports.get(def.id) ?? null, job: [...jobs.values()].filter(j => j.engine === def.id).at(-1) ?? null };
+      return { ...def, kvCapability: kvCapability(def.id), hardwareIssue, installable: !def.service || !!def.installableService, backends, backend: def.id === 'llama.cpp' ? selectedBackend() : null, compatibility, ...(auxiliary ? { packageStatus: item.kind, notice: item.notice } : {}), ...(service ? { serviceStatus: service } : {}), config: { ...c, hasApiKey: !!apiKey, executable: path || c.executable || '' }, installed: !!(path || (def.service && service?.state === 'ready')), bundled, version: path && (readComponentVersion(path) || (path === adaptive?.path ? adaptive.version : null) || (versions.size && versions.get(fingerprint(path))) || (c.executable === path ? c.version : null) || discoveredVersion(path) || (bundled ? readBundledVersion(def.id) : null)), update: reports.get(def.id) ?? null, job: [...jobs.values()].filter(j => j.engine === def.id).at(-1) ?? null };
     }) };
   }
   function readComponentVersion(path) { try { return JSON.parse(readFileSync(join(dirname(path),'engine-component.json'),'utf8')).version || null; } catch { return null; } }
   function readBundledVersion(id) { try { return JSON.parse(readFileSync(join(bundledRoot, 'manifest.json'), 'utf8')).engines[id]?.version ?? null; } catch { return null; } }
-  async function releases(id) {
+  async function releases(id, signal) {
     const def = engineDefinition(id);
-    const list = await releaseList(def.repo, { fetcher });
+    const list = await releaseList(def.repo, { fetcher, signal });
     // llama.cpp publishes numbered bXXXX builds as GitHub prereleases. They are
     // the official Windows binaries, so excluding all prereleases made llama
     // appear to have no update even when a new build was available.
-    const stable = list.filter(r => !r.draft && Array.isArray(r.assets) && (!r.prerelease || (id === 'llama.cpp' && /^b\d+$/.test(r.tag_name))));
-    return id === 'llama.cpp' ? stable.find(r => /^b\d+$/.test(r.tag_name)) : stable[0];
+    const stable = list.filter(r => r && typeof r.tag_name === 'string' && !r.draft && Array.isArray(r.assets) && (!r.prerelease || (id === 'llama.cpp' && /^b\d+$/.test(r.tag_name))));
+    if (id === 'strata') {
+      // App releases may contain only a different shape. Compare the engine
+      // version in the signed-off package name, never the desktop tag.
+      const candidates = [];
+      for (const release of stable) {
+        try {
+          const asset = assetFor(id, release);
+          const version = releaseVersion(id, release, asset);
+          if (compareEngineVersions(version, version) === 0) candidates.push({ release, version });
+        } catch { /* no verified Windows build of this shape here */ }
+      }
+      return candidates.sort((a,b) => compareEngineVersions(b.version, a.version))[0]?.release ?? stable[0];
+    }
+    const eligible = stable.filter(r => {
+      if (id === 'llama.cpp') return /^b\d+$/.test(r.tag_name);
+      if (id === 'basalt') return /^v?\d+\.\d+\.\d+(?:\+[\w.-]+)?$/.test(r.tag_name);
+      if (id === 'magnitude' && r.tag_name.includes('@')) return r.tag_name.startsWith('@magnitudedev/cli@');
+      return true;
+    });
+    const ranked = eligible.filter(r => compareEngineVersions(r.tag_name, r.tag_name) === 0)
+      .sort((a, b) => compareEngineVersions(b.tag_name, a.tag_name));
+    if (id === 'llama.cpp') {
+      // GitHub exposes a build as its files arrive. A runtime-only upload
+      // must not hide the newest complete build for this backend.
+      for (const release of ranked) {
+        try { assetFor(id, release); return release; } catch { /* incomplete */ }
+      }
+    }
+    return ranked[0] ?? eligible[0];
   }
   function assetFor(id, release) {
     const assets = Array.isArray(release?.assets) ? release.assets : [];
@@ -421,40 +494,122 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
     if (id === 'strata' && config(id).variant === 'q4_lite') patterns[id] = /^strata-q4-lite-.*-windows-x86_64-(?:cuda-cuda13|cuda-cuda12|hip|sycl)\.tar\.gz$/;
     if (id === 'llama.cpp') patterns[id] = { cpu: /^llama-b\d+-bin-win-cpu-x64\.zip$/, cuda12: /^llama-b\d+-bin-win-cuda-12\.\d+-x64\.zip$/, cuda13: /^llama-b\d+-bin-win-cuda-13\.\d+-x64\.zip$/, vulkan: /^llama-b\d+-bin-win-vulkan-x64\.zip$/ }[selectedBackend()];
     const matcher = engineDefinition(id).assetPattern ? new RegExp(engineDefinition(id).assetPattern) : patterns[id];
-    const matches = assets.filter(a => matcher instanceof RegExp && matcher.test(a.name));
-    const priority = id === 'strata' ? ['cuda-cuda13', 'cuda-cuda12', 'hip', 'sycl'] : [];
+    const matches = assets.filter(a => matcher instanceof RegExp && matcher.test(a?.name)
+      && /^sha256:[a-f0-9]{64}$/i.test(a.digest || '') && Number.isSafeInteger(a.size) && a.size > 0
+      && !/[\\/]/.test(a.name)
+      && a.browser_download_url?.startsWith(`https://github.com/${engineDefinition(id).repo}/releases/download/`));
+    const cards = id === 'strata' ? hardwareProbe().map(c => [c.vendor,c.name,c.backend].join(' ')).join(' ') : '';
+    const priority = id !== 'strata' ? [] : /nvidia|cuda/i.test(cards) ? ['cuda-cuda13', 'cuda-cuda12']
+      : /radeon|amd|hip/i.test(cards) ? ['hip'] : /intel|sycl/i.test(cards) ? ['sycl'] : ['cuda-cuda13','cuda-cuda12','hip','sycl'];
+    if (priority.length && matches.length && !matches.some(a => priority.some(p => a.name.endsWith(p + '.tar.gz'))))
+      throw new Error('此版本没有适配当前显卡的 Strata Windows 包。');
     const asset = priority.length
-      ? matches.sort((a, b) => priority.findIndex(p => a.name.includes(p)) - priority.findIndex(p => b.name.includes(p)))[0]
+      ? matches.filter(a => priority.some(p => a.name.endsWith(p + '.tar.gz'))).sort((a, b) => priority.findIndex(p => a.name.includes(p)) - priority.findIndex(p => b.name.includes(p))
+        || compareEngineVersions(releaseVersion(id, release, b), releaseVersion(id, release, a)))[0]
       : matches[0] ?? (id === 'koboldcpp' ? assets.find(a => a.name === 'koboldcpp.exe') : null);
     if (!asset || !/^sha256:[a-f0-9]{64}$/i.test(asset.digest || '') || !asset.browser_download_url?.startsWith(`https://github.com/${engineDefinition(id).repo}/releases/download/`) || !Number.isSafeInteger(asset.size) || asset.size < 1) throw new Error('此引擎版本缺少对应 Windows 包或官方 SHA-256。');
+    if (id === 'llama.cpp') {
+      if (!asset.name.startsWith('llama-' + release.tag_name + '-'))
+        throw new Error('安装包构建号与发布版本不一致。');
+      const suffix = /-bin-win-(cuda-\d+\.\d+-x64)\.zip$/.exec(asset.name)?.[1];
+      if (suffix) {
+        const name = 'cudart-llama-bin-win-' + suffix + '.zip';
+        const url = 'https://github.com/' + engineDefinition(id).repo + '/releases/download/' + release.tag_name + '/' + name;
+        const runtime = assets.find(a => a?.name === name && a.browser_download_url === url
+          && /^sha256:[a-f0-9]{64}$/i.test(a.digest || '') && Number.isSafeInteger(a.size) && a.size > 0);
+        if (!runtime) throw new Error('CUDA 更新包缺少匹配的官方运行库或校验信息，已保留原引擎。');
+        return { ...asset, sha256: asset.digest.slice(7), runtime: { ...runtime, sha256: runtime.digest.slice(7) } };
+      }
+    }
     return { ...asset, sha256: asset.digest.slice(7) };
   }
   const releaseVersion = (id, release, asset) => id === 'strata' ? /^strata-(?:engine|q4-lite)-(.+?)-windows-/.exec(asset.name)?.[1] || release.tag_name : release.tag_name;
-  async function check(id) {
-    if (engineDefinition(id).service && !engineDefinition(id).installableService || engineDefinition(id).installation === 'source') {
-      try {
-        const release = await releases(id);
-        const result = { version: release?.tag_name || null, available: false, comparisonKnown: false, managedExternally: true, message: release ? '此引擎在独立环境中维护，请在部署环境更新版本。' : '仓库尚无正式发布版本，请在部署环境维护。' };
-        reports.set(id,result); changed(); return result;
-      } catch (error) { const result = { managedExternally:true, available:false, comparisonKnown:false, message:`未能联网检查 ${engineDefinition(id).name} 版本；本机服务连接仍可使用。`, error: describeEngineError(error) }; reports.set(id,result); changed(); return result; }
+  const selected = id => id === 'strata' ? (config(id).variant || 'standard') : id === 'llama.cpp' ? selectedBackend() : id;
+  const currentRow = id => state().engines.find(e => e.id === id);
+  async function candidate(id, row, signal) {
+    const selection = selected(id);
+    const [release, current] = await Promise.all([releases(id, signal), localVersion(row)]);
+    signal?.throwIfAborted();
+    if (!release) {
+      if (id === 'powerinfer') throw new Error('PowerInfer 暂无官方 Windows 发布版本，已跳过下载。');
+      throw new Error('尚未发布可用版本。');
     }
-    try { const release = await releases(id); if (!release) throw new Error('尚未发布可用版本。'); const asset = id === 'basalt' ? null : assetFor(id, release), version = releaseVersion(id, release, asset); const current = state().engines.find(e => e.id === id); const result = { version, current: current.version, available: !current.installed || (current.version ? (compareEngineVersions(version, current.version) ?? 0) > 0 : false), comparisonKnown: compareEngineVersions(version, current.version) !== null, assetName: asset?.name, downloadUrl: asset ? 'https://gh-proxy.com/' + asset.browser_download_url : null, message: '下载通过国内加速链接，安装前校验官方 SHA-256。' }; reports.set(id, result); changed(); return result; } catch (error) { const result = { error: describeEngineError(error) }; reports.set(id, result); changed(); return result; }
+    if (selection !== selected(id) || (executable(id) || '') !== (row.installed ? row.config.executable || '' : ''))
+      throw new Error('引擎规格或路径已改变，请重新检查。');
+    const component = id === 'strata' ? assetFor(id, release) : null;
+    const version = releaseVersion(id, release, component);
+    const report = updateDecision(row.installed, current, version);
+    if (!report.available) return { report };
+    const asset = component || (id === 'basalt' ? engineAsset(release) : assetFor(id, release));
+    return { report: { ...report, assetName: asset.name, downloadUrl: 'https://gh-proxy.com/' + asset.browser_download_url,
+      message: '下载通过国内加速链接，安装前校验官方 SHA-256。' }, release, asset };
+  }
+  async function check(id, row = currentRow(id)) {
+    const def = engineDefinition(id), token = Symbol(id);
+    checks.set(id, token);
+    const external = (def.service && !def.installableService) || def.installation === 'source';
+    let result;
+    try {
+      if (external) {
+        const release = await releases(id);
+        result = { version: release?.tag_name || null, available: false, comparisonKnown: false, managedExternally: true,
+          message: release ? '此引擎在独立环境中维护，请在部署环境更新版本。' : '仓库尚无正式发布版本，请在部署环境维护。' };
+      } else result = (await candidate(id, row)).report;
+    } catch (error) { result = { ...(external ? { managedExternally: true } : {}), available: false, error: describeEngineError(error) }; }
+    if (checks.get(id) !== token || batchClosed) return { available: false, message: '原检查已失效。' };
+    reports.set(id, result);
+    changed();
+    return result;
   }
   async function checkAll() {
     const rows = state().engines;
-    const engines = await Promise.all(rows.map(async e => ({ id: e.id, name: e.name, installed: e.installed, ...(await check(e.id)) })));
+    const engines = await Promise.all(rows.map(async e => ({ id: e.id, name: e.name, installed: e.installed, ...(await check(e.id, e)) })));
     return { checkedAt: new Date().toISOString(), engines };
   }
-  function install(id) {
+  function activate(id, result) {
+    const old = saved.configs[id];
+    saved.configs[id] = { ...old, executable: result.executable, version: result.version };
+    try { persist(); } catch (error) { saved.configs[id] = old; throw error; }
+  }
+  function install(id, { batch = false, onProgress, signal, complete } = {}) {
     const definition = engineDefinition(id);
     if (definition.service && !definition.installableService) throw new Error(definition.unavailableReason || '此引擎需要在独立环境部署，请先连接服务。');
-    engineDefinition(id); if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('请等待当前引擎下载完成。');
+    if (batchClosed || (batchRunning && !batch) || [...jobs.values()].some(j => j.state === 'running')) throw new Error('请等待当前引擎下载完成。');
+    const previous = currentRow(id);
+    checks.delete(id);
+    if (batch && !previous.installed) throw new Error('未安装该引擎，已跳过自动更新。');
     const abort = new AbortController(), job = { id: randomUUID(), engine: id, state: 'running', percent: 0, message: '正在检查版本…' }; jobs.set(job.id, job); aborts.set(job.id, abort);
-    const progress = value => { job.message = value.summary || '正在通过国内加速下载…'; if (value.total) job.percent = Math.round(value.downloaded / value.total * 100); changed(); };
+    const cancel = () => abort.abort();
+    if (signal?.aborted) cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
+    const progress = value => { onProgress?.(value); job.message = value.summary || '正在通过国内加速下载…'; if (value.total) job.percent = Math.round(value.downloaded / value.total * 100); changed(); };
     void (async () => {
-      if (definition.installation === 'source') { const result = await installSourceEngine(definition, { directory, signal: abort.signal, progress, runExecutable, baseExecutable: executable('basalt') }); saved.configs[id] = { ...saved.configs[id], executable: result.executable, version: result.version }; persist(); return; }
-      if (isBasaltFamily(id)) { const old = executable(id); const result = await installBasalt({ enginesDirectory: join(directory, 'packages', id), repo: definition.repo, selectedRelease: id === 'basalt' ? null : await releases(id), previousExecutable: old || executable('basalt'), fetcher, runExecutable, extractArchive, signal: abort.signal, onProgress: progress }); saved.configs[id] = { ...saved.configs[id], executable: result.executable, version: result.version }; persist(); return; }
-      const release = await releases(id), asset = assetFor(id, release), parent = join(directory, 'packages', id === 'strata' && config(id).variant === 'q4_lite' ? 'strata-q4-lite' : id, ...(id === 'llama.cpp' ? [selectedBackend()] : [])), target = join(parent, `${String(release.tag_name).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100)}-${randomUUID().slice(0, 8)}`), archive = join(directory, asset.name + '.part-' + randomUUID());
+      abort.signal.throwIfAborted();
+      if (definition.installation === 'source') {
+        if (previous.installed) {
+          job.skipped = true; job.message = '此引擎由源码构建，无法确认有新版，未重复安装。'; return;
+        }
+        const result = await installSourceEngine(definition, { directory, signal: abort.signal, progress, runExecutable, baseExecutable: executable('basalt') });
+        abort.signal.throwIfAborted();
+        activate(id, result); return;
+      }
+      const { release, asset, report } = await candidate(id, previous, abort.signal);
+      const { version } = report;
+      reports.set(id, report);
+      if (!report.available) {
+        job.skipped = true;
+        job.message = report.message;
+        return;
+      }
+      if (isBasaltFamily(id)) {
+        const result = await installBasalt({ enginesDirectory: join(directory, 'packages', id), repo: definition.repo,
+          selectedRelease: release, installedVersion: report.current, previousExecutable: executable(id), dependencyExecutable: executable('basalt'),
+          fetcher, runExecutable, extractArchive, signal: abort.signal, onProgress: progress });
+        abort.signal.throwIfAborted();
+        if (result.current) { job.skipped = true; job.message = result.message; return; }
+        activate(id, result); return;
+      }
+      const parent = join(directory, 'packages', id === 'strata' && config(id).variant === 'q4_lite' ? 'strata-q4-lite' : id, ...(id === 'llama.cpp' ? [selectedBackend()] : [])), target = join(parent, `${String(release.tag_name).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100)}-${randomUUID().slice(0, 8)}`), archive = join(directory, asset.name + '.part-' + randomUUID());
       await mkdir(parent, { recursive: true });
       try {
         await downloadVerified(asset, archive, { fetcher, signal: abort.signal, resume: true, downloadEngine: fetcher === fetch ? getDownloadEngine() : null, onProgress: progress }); job.message = '校验通过，正在安装…'; changed();
@@ -467,21 +622,37 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
           if (verbose.stdout.split(/\r?\n/).some(p => p && !/^[-d]/.test(p))) throw new Error('引擎包包含链接或不支持的条目。');
           await mkdir(target); await runExecutable('tar.exe', ['-xzf', archive, '-C', target], { windowsHide: true, timeout: 300000 });
         }
-        let program = findProgram(target, [engineDefinition(id).program]); if (!program) throw new Error('引擎安装包中未找到启动程序。');
-        if (id === 'llama.cpp' && selectedBackend().startsWith('cuda')) {
-          const suffix = /-bin-win-(cuda-\d+\.\d+-x64)\.zip$/.exec(asset.name)?.[1];
-          const runtime = (Array.isArray(release?.assets) ? release.assets : []).find(a => a.name === `cudart-llama-bin-win-${suffix}.zip`);
-          if (!runtime || !/^sha256:[a-f0-9]{64}$/i.test(runtime.digest || '') || !runtime.browser_download_url?.startsWith(`https://github.com/${engineDefinition(id).repo}/releases/download/`) || !Number.isSafeInteger(runtime.size) || runtime.size < 1) throw new Error('CUDA 更新包缺少官方运行库或校验信息，已保留原引擎。');
+        let program = findProgram(target, id === 'strata' && config(id).variant === 'q4_lite' ? ['strata.exe', 'strata-q4-lite.exe'] : [engineDefinition(id).program]); if (!program) throw new Error('引擎安装包中未找到启动程序。');
+        if (asset.runtime) {
           const runtimeArchive = archive + '-cudart';
-          try { await downloadVerified({ ...runtime, sha256: runtime.digest.slice(7) }, runtimeArchive, { fetcher, signal: abort.signal, resume: true, downloadEngine: fetcher === fetch ? getDownloadEngine() : null, onProgress: progress }); await extractArchive(runtimeArchive, target, abort.signal); } finally { await rm(runtimeArchive, { force: true }).catch(() => {}); }
+          try { await downloadVerified(asset.runtime, runtimeArchive, { fetcher, signal: abort.signal, resume: true, downloadEngine: fetcher === fetch ? getDownloadEngine() : null, onProgress: progress }); await extractArchive(runtimeArchive, target, abort.signal); } finally { await rm(runtimeArchive, { force: true }).catch(() => {}); }
         }
         await prepareOptionalEngine(definition, target, program, { signal: abort.signal, progress, fetcher, runExecutable, release });
         job.message = '正在验证新引擎支持当前加载参数…'; changed();
         await verifyEngineOptions(id, program, config(id), runExecutable);
-        saved.configs[id] = { ...saved.configs[id], executable: program, version: releaseVersion(id, release, asset) }; persist();
+        if (id === 'strata') {
+          const component = JSON.parse(readFileSync(join(dirname(program), 'engine-component.json'), 'utf8').replace(/^\uFEFF/, ''));
+          if (component.id !== (config(id).variant === 'q4_lite' ? 'strata-q4-lite' : 'strata-engine')
+              || compareEngineVersions(component.version, version) !== 0)
+            throw new Error('Strata 组件规格或版本与下载清单不符，已保留原引擎。');
+        }
+        abort.signal.throwIfAborted();
+        activate(id, { executable: program, version });
       } catch (error) { await rm(target, { recursive: true, force: true }).catch(() => {}); throw error; }
       finally { await rm(archive, { force: true }).catch(() => {}); }
-    })().then(() => { job.state = 'done'; job.percent = 100; job.message = '安装完成，已保留模型与引擎参数，下次加载使用新版本。'; }).catch(error => { job.state = abort.signal.aborted ? 'cancelled' : 'error'; job.message = error.message; }).finally(() => { aborts.delete(job.id); changed(); });
+    })().then(() => {
+      checks.delete(id);
+      job.state = 'done'; job.percent = 100;
+      if (job.skipped) return;
+      const version = saved.configs[id].version;
+      job.message = '安装完成，已保留模型与引擎参数，下次加载使用新版本。';
+      reports.set(id, { version, current: version, available: false, comparisonKnown: true, message: job.message });
+    }).catch(error => { job.state = abort.signal.aborted ? 'cancelled' : 'error'; job.message = error.message; }).finally(() => {
+      signal?.removeEventListener('abort', cancel);
+      aborts.delete(job.id);
+      complete?.({ ...job });
+      changed();
+    });
     return { ...job };
   }
   let batchRunning=false,batchClosed=false;
@@ -491,19 +662,62 @@ export function createEngineManager({ directory, legacyEngine = () => '', hardwa
     try{const models=await discoverServiceModels(config(id),{fetcher});recordServiceStatus(id,true,`服务已响应，发现 ${models.length} 个模型。`);return models;}
     catch(error){recordServiceStatus(id,false,'服务未启动或无法访问。');throw error;}
   }
-  function installAll() {
-    if(batchRunning)throw new Error('引擎批量更新正在进行。');
-    const queue=state().engines.filter(e=>e.installed&&e.update?.available).map(e=>e.id);
-    if(!queue.length)throw new Error('请先检查更新，当前没有已安装引擎的可用更新。');
-    batchRunning=true;void(async()=>{for(const id of queue){if(batchClosed)break;try{const job=install(id);for(;;){const current=jobs.get(job.id);if(batchClosed||current?.state!=='running')break;await new Promise(r=>setTimeout(r,500));}}catch(error){reports.set(id,{error:error.message});changed();}}})().finally(()=>{batchRunning=false;});return {ok:true,engines:queue};
+  function installAll(installComfy = null) {
+    if (batchRunning || [...jobs.values()].some(j => j.state === 'running')) throw new Error('引擎更新正在进行。');
+    const queue = state().engines.filter(e => e.installed && e.installable && e.update?.available).map(e => e.id);
+    if (installComfy) queue.push('comfyui');
+    if (!queue.length) return { ok: true, engines: [] };
+    batchRunning = true;
+    void (async () => {
+      for (const id of queue) {
+        if (batchClosed) break;
+        try {
+          if (id === 'comfyui') installComfy();
+          else if (reports.get(id)?.available) await new Promise(complete => install(id, { batch: true, complete }));
+        }
+        catch (error) { reports.set(id, { error: error.message }); changed(); }
+      }
+    })().finally(() => { batchRunning = false; changed(); });
+    return { ok: true, engines: queue };
   }
   async function checkAndInstallAll() {
     const checked = await checkAll();
-    const queue = state().engines.filter(e => e.installed && !e.service && e.update?.available).map(e => e.id);
-    if (!queue.length) return { ok: true, checkedAt: checked.checkedAt, engines: [], checked: checked.engines };
     return { ...installAll(), checkedAt: checked.checkedAt, checked: checked.engines };
   }
-  return { state, config, executable, check, checkAll, checkAndInstallAll, install, installAll, probeService, recordServiceStatus, setDefault(id) { engineDefinition(id); saved.defaultEngine = id; persist(); return state(); }, save(id, input) { const def = engineDefinition(id); const next = validateEngineConfig(input, def); saved.configs[id] = { ...saved.configs[id], ...next }; serviceStatus.delete(id); persist(); return state(); }, cancel(id) { aborts.get(id)?.abort(); return state(); }, close() { batchClosed=true;for (const a of aborts.values()) a.abort(); }, directory };
+  async function updateBasalt({ signal, onProgress }) {
+    const job = await new Promise(complete => install('basalt', { complete, signal, onProgress }));
+    if (job.state !== 'done') throw new Error(job.message);
+    return { current: !!job.skipped, version: currentRow('basalt').version, executable: executable('basalt'),
+      message: job.message, restartRequired: !job.skipped };
+  }
+  return { state, config, executable, check, updateBasalt, checkAll, checkAndInstallAll, install, installAll, probeService, recordServiceStatus, setDefault(id) { engineDefinition(id); saved.defaultEngine = id; persist(); return state(); }, save(id, input) {
+    if ([...jobs.values()].some(j => j.engine === id && j.state === 'running')) throw new Error('此引擎正在更新，请稍后再保存。');
+    if (input.previousExecutable !== undefined && input.previousExecutable !== (executable(id) || ''))
+      throw new Error('引擎文件已更新，请重新打开设置。');
+    const next = validateEngineConfig(input, engineDefinition(id)), old = config(id);
+    if (input.previousExecutable !== undefined) delete next.version;
+    const slot = c => id === 'strata' ? c.variant || 'standard' : id === 'llama.cpp' ? selectedBackend(c.backend || 'auto') : '';
+    const changedSlot = slot(old) !== slot({ ...old, ...next });
+    if (id === 'llama.cpp' && !changedSlot && next.backend && next.backend !== old.backend && !next.executable) {
+      next.executable = old.executable;
+      next.version = old.version;
+    }
+    if (changedSlot) {
+      const slots = ((saved.selections ??= {})[id] ??= {});
+      if (old.executable) slots[slot(old)] = { executable: old.executable, version: old.version };
+      const selected = slots[slot({ ...old, ...next })];
+      if (!next.executable || next.executable === old.executable || next.executable === executable(id)) {
+        next.executable = selected?.executable && existsSync(selected.executable) ? selected.executable : '';
+        next.version = next.executable ? selected.version : undefined;
+      }
+      for (const [key, job] of jobs) if (job.engine === id) jobs.delete(key);
+    }
+    if (next.executable !== undefined && next.executable !== old.executable && next.version === undefined) {
+      next.version = next.executable && next.executable === executable(id) ? old.version : undefined;
+    }
+    saved.configs[id] = { ...saved.configs[id], ...next };
+    checks.delete(id); reports.delete(id); serviceStatus.delete(id); persist(); return state();
+  }, cancel(id) { aborts.get(id)?.abort(); return state(); }, close() { batchClosed=true;for (const a of aborts.values()) a.abort(); }, directory };
 }
 
 function radianceScript(program) {

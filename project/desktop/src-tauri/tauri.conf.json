@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Basalt",
+  "productName": "aibox",
   "identifier": "local.basalt.launcher",
   "build": {
     "beforeBuildCommand": "",
@@ -24,7 +24,7 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "Basalt 本地 AI 客户端",
+    "shortDescription": "aibox 本地 AI 客户端",
     "longDescription": "基于 Strata MIT 源码的桌面客户端，使用 Basalt 推理引擎。",
     "resources": {
       "../../host/dist/": "host/dist/",
@@ -35,7 +35,7 @@
       "../../LICENSE": "LICENSE-Strata.txt",
       "../../engines/strata/": "engines/strata/",
       "../../engines/llama.cpp/": "engines/llama.cpp/",
-      "icons/icon.ico": "Basalt-0.2.46.ico"
+      "icons/icon.ico": "aibox-0.2.47.ico"
     },
     "linux": {
       "appimage": {
@@ -61,18 +61,18 @@
         ]
       }
     },
-    "publisher": "Basalt",
-    "homepage": "https://github.com/JFbj-create/Basalt-"
+    "publisher": "aibox",
+    "homepage": "https://github.com/JFbj-create/aibox"
   },
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://gh-proxy.com/https://github.com/JFbj-create/Basalt-/releases/latest/download/latest.json",
-        "https://github.com/JFbj-create/Basalt-/releases/latest/download/latest.json"
+        "https://gh-proxy.com/https://github.com/JFbj-create/aibox/releases/latest/download/latest.json",
+        "https://github.com/JFbj-create/aibox/releases/latest/download/latest.json"
       ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA4NDZEQjEyRTI2QzZGQ0IKUldUTGIyemlFdHRHQ0lydG1aQy80M0FKSTB2UGpoMDR3Q25MSDQzNXlXNCtuS2dBRWl3Z2YvRmQK"
     }
   },
-  "version": "0.2.46",
+  "version": "0.2.47",
   "mainBinaryName": "BasaltLauncher"
 }

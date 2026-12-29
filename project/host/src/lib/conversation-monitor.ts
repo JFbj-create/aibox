@@ -23,6 +23,31 @@ export interface ConversationReading extends ConversationSlot {
   current: boolean;
 }
 
+/** Use this conversation's engine, not whichever model is the app default. */
+export function conversationRuntime<T extends { status: string; metrics: Record<string, any> | null; context?: number }>(
+  instances: T[], chats: MonitoredChat[], current: MonitoredChat | null,
+): { instance: T; slot: ConversationReading; usedTokens: number | null; processing: boolean } | null {
+  if (!current) return null;
+  const ready = instances.filter(instance => instance.status === 'ready');
+  const matches = ready.flatMap(instance => {
+    const slots: ConversationSlot[] = Array.isArray(instance.metrics?.live?.slot_details) ? instance.metrics!.live.slot_details : [];
+    // Anonymous telemetry is useful only when one engine and one chat are working.
+    const scoped = ready.length === 1 ? slots : slots.filter(slot => slot.session_id || slot.conversation_id);
+    const slot = conversationReadings(chats, current, scoped).find(row => row.current && row.id != null);
+    if (!slot) return [];
+    const nativeSlot = scoped.find(row => row.id === slot.id);
+    // The row also marks a chat waiting for a slot as busy. Only native activity
+    // makes its cached count fresher than the last completed request.
+    const processing = nativeSlot?.is_processing === true || nativeSlot?.is_processing === undefined
+      && ['reading', 'prefill', 'prompt', 'generating', 'thinking'].includes(nativeSlot?.state ?? '');
+    const valid = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+    const usedTokens = valid(slot.ctx_used) ? slot.ctx_used
+      : processing && valid(slot.prefill_done) ? slot.prefill_done + (valid(slot.generated) ? slot.generated : 0) : null;
+    return [{ instance, slot, usedTokens, processing }];
+  });
+  return matches.find(row => row.processing) ?? matches[0] ?? null;
+}
+
 /** Cache occupancy and request capacity are not conversation identities. */
 export function conversationReadings(chats: MonitoredChat[], current: MonitoredChat | null, slots: ConversationSlot[]): ConversationReading[] {
   const known = new Map(chats.filter(c => !c.archived && !c.showcase).map(c => [c.id, c]));

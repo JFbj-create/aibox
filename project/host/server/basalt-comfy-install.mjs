@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { getDownloadEngine, sha256File } from './basalt-transfer.mjs';
-import { latestRelease, compareVersions } from './basalt-updates.mjs';
+import { latestRelease, updateDecision } from './basalt-updates.mjs';
 
 const execute = promisify(execFile);
 export const COMFY_MANIFEST = JSON.parse(readFileSync(new URL('./comfyui-manifest.json', import.meta.url), 'utf8'));
@@ -17,6 +17,23 @@ export const comfyInstalledRoot = base => {
   return existsSync(join(p, 'ComfyUI', 'main.py')) && existsSync(join(p, 'python_embeded', 'python.exe')) ? p : null;
 };
 
+export function comfyInstallation(base) {
+  const root = comfyInstalledRoot(base);
+  let version = null;
+  if (root) {
+    try {
+      const pointer = JSON.parse(readFileSync(join(base, 'current.json'), 'utf8'));
+      if (resolve(pointer.root) === resolve(root)) version = pointer.version;
+    } catch {}
+    if (!version) {
+      try {
+        const source = readFileSync(join(root, 'ComfyUI', 'comfyui_version.py'), 'utf8');
+        version = /^__version__\s*=\s*["'](v?\d+\.\d+\.\d+)["']/m.exec(source)?.[1] || null;
+      } catch {}
+    }
+  }
+  return { root, version };
+}
 export async function rankComfyMirrors(url, { fetcher = fetch, signal, timeoutMs = 6500 } = {}) {
   const urls = [...COMFY_MIRRORS.map(m => m + url), url];
   const results = await Promise.all(urls.map(async source => {
@@ -60,10 +77,17 @@ export function validateSevenZipListing(text, stage) {
 export async function installComfy({ base, variant = 'nvidia-cu126', update = false, signal, onProgress = () => {}, download = value => getDownloadEngine().download(value), fetcher = fetch, runExecutable = execute }) {
   if (!COMFY_MANIFEST.assets[variant]) throw new Error('请选择 NVIDIA、AMD、Intel 或 CPU 安装规格。');
   let asset = COMFY_MANIFEST.assets[variant], version = COMFY_MANIFEST.version;
-  if (update) {
-    const release = await latestRelease(COMFY_MANIFEST.repository, { fetcher, signal });
-    asset = comfyReleaseAsset(release, variant); version = release.tag_name;
+  const current = comfyInstallation(base);
+  const release = update ? await latestRelease(COMFY_MANIFEST.repository, { fetcher, signal }) : null;
+  if (update && !release) throw new Error('未找到 ComfyUI 正式版本。');
+  if (release) version = release.tag_name;
+  const decision = updateDecision(!!current.root, current.version, version);
+  if (!decision.available) {
+    onProgress({ state: 'done', percent: 100, message: decision.message, path: current.root });
+    return { ...current, skipped: true, report: decision };
   }
+  if (release) asset = comfyReleaseAsset(release, variant);
+  signal?.throwIfAborted();
   const cache = join(base, 'downloads'), stage = join(base, `staging-${randomUUID()}`), destination = join(base, 'versions', `${version}-${variant}-${randomUUID().slice(0,8)}`);
   await mkdir(cache, { recursive: true });
   const extractor = join(cache, '7zr.exe'), archive = join(cache, `${version}-${asset.name}`);

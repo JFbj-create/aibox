@@ -108,6 +108,9 @@ int main() {
             c.slot_of(0, 39) != basalt::core::kNotResident)
             return fail("residency after the shrink");
         if (c.admit(0, 40) != basalt::core::kNotResident) return fail("admission into the shrunk tail");
+        if (c.grow_boundary(0) != 0 || c.grow_boundary(33ll << 20) != (40ll << 20) ||
+            c.grow_boundary(40ll << 20) != (40ll << 20) || c.grow_boundary(1ll << 40) != c.full_bytes())
+            return fail("workspace segment boundary");
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)

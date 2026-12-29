@@ -18,7 +18,7 @@ import { which } from './util.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
 import { completionTelemetry } from './basalt-engine-telemetry.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
-import { isContextOverflow } from './agent/context-budget.mjs';
+import { localCompletion } from './basalt-chat-context.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
 const STRATA_DEFAULT_URL = 'http://127.0.0.1:8095/v1';
@@ -209,12 +209,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* -------------------------------------------------------------- the stream --- */
 
-export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [] }) {
+export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [], instance, sessionId }) {
   const be = await detectBackend();
 
   if (be.kind === 'strata') {
     return proxyCompletion({
-      baseUrl: be.baseUrl,
+      baseUrl: be.baseUrl, instance, sessionId,
       message,
       history,
       systemPrompt,
@@ -228,7 +228,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 
   if (be.kind === 'engine' || be.kind === 'openai-compatible') {
     return proxyCompletion({
-      baseUrl: be.baseUrl,
+      baseUrl: be.baseUrl, instance, sessionId,
       message,
       history,
       systemPrompt,
@@ -251,8 +251,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 
 /* --------------------------------------------------------- real engine path --- */
 
-export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={}, sessionId = null, retry = false }) {
-  const started = Date.now();
+export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={}, sessionId = null, instance }) {
   engine?.beginReading(0, engine.variantId);
   const messages = [
     ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
@@ -260,7 +259,21 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     { role: 'user', content:images.length?[{type:'text',text:message},...images.map(i=>({type:'image_url',image_url:{url:i.url}}))]:message },
   ];
 
+  if (instance?.engine === 'basalt' && instance.contextCapacity?.placement === 'gpu-first-host')
+    extra = { return_progress: true, ...extra };
   const sampling = samplingFromExpert(getStore().expert);
+  return localCompletion({ instance, baseUrl, modelId, messages, sessionId, onFrame, signal,
+    send: request => streamCompletion({ baseUrl, modelId, authorization, supervised, engine, sampling, extra, ...request }) });
+}
+
+async function streamCompletion({ baseUrl, modelId, authorization, supervised, engine, sampling, extra,
+  messages, sessionId, onFrame, signal, summaryTokens }) {
+  const started = Date.now();
+  if (summaryTokens) {
+    engine = null;
+    sampling = { max_tokens: summaryTokens };
+    extra = {};
+  }
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}), ...(sessionId ? { 'x-session-id': sessionId, 'x-session-conversations': '1' } : {}) },
@@ -278,13 +291,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => '');
-    if (isContextOverflow({ message: detail })) {
-      // Some local engines report a smaller effective window than the UI setting.
-      // Retry once with only the newest exchanges instead of surfacing a raw 400.
-      if (!retry && history.length) return proxyCompletion({ baseUrl, message, history: history.slice(-2), systemPrompt, onFrame, signal, supervised, engine, modelId, authorization, images, extra, sessionId, retry: true });
-      throw Object.assign(new Error('对话内容超过当前模型的上下文容量，已保留最近消息；请压缩历史消息或把较长内容作为文件分段读取。'), { code: 'CONTEXT_WINDOW_EXCEEDED', details: detail });
-    }
-    throw new Error(`Engine responded ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+    throw Object.assign(new Error('引擎请求失败 (' + res.status + ')：' + detail.slice(0, 1200)), { details: detail });
   }
 
   onFrame({ type: 'start', demo: false });
@@ -336,7 +343,10 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
         } catch {
           continue;
         }
-        if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
+        if (parsed.error) {
+          await reader.cancel().catch(() => {});
+          throw Object.assign(new Error(parsed.error.message ?? String(parsed.error)), { code: parsed.error.code, details: JSON.stringify(parsed.error) });
+        }
         if(parsed.strata_mcp)onFrame({type:'native-tool',event:parsed.strata_mcp});
         if(parsed.timings)timings=parsed.timings;
         const observed = completionTelemetry(parsed);
@@ -345,7 +355,8 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
           if (observed.tokensIn !== undefined) promptTokens = observed.tokensIn;
           if (observed.tokensOut !== undefined) out = observed.tokensOut;
           if (observed.cachedTokens !== undefined) cachedTokens = observed.cachedTokens;
-          if (engineTelemetry.tps !== undefined || engineTelemetry.promptTps !== undefined) onFrame({ type: 'stats', ...engineTelemetry, source: 'engine' });
+          const contextTokens = promptTokens !== null && out !== null ? promptTokens + out : undefined;
+          onFrame({ type: 'stats', ...engineTelemetry, ...(contextTokens === undefined ? {} : { contextTokens }), source: 'engine' });
         }
         if(parsed.choices?.[0]?.finish_reason)finishReason=parsed.choices[0].finish_reason;
 
@@ -389,7 +400,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   const tps = engineTelemetry.tps ?? (out !== null && decodeMs > 0 ? Number((out / (decodeMs / 1000)).toFixed(1)) : null);
   const usageSource = promptTokens !== null && out !== null ? 'reported' : 'unavailable';
 
-  const result = { ...engineTelemetry, tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, promptTps:engineTelemetry.promptTps ?? null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : firstTokenAt - started };
+  const result = { ...engineTelemetry, ...(promptTokens !== null && out !== null ? { contextTokens: promptTokens + out } : {}), tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, promptTps:engineTelemetry.promptTps ?? null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : firstTokenAt - started };
   onFrame({ type: 'done', ...result, demo: false });
   return result;
 }

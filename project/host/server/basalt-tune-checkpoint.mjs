@@ -6,12 +6,13 @@ import { candidateKey, TUNING_PROFILES } from './basalt-autotune.mjs';
 export function trialOptions(result) {
   return Object.fromEntries(Object.entries(result).filter(([key]) => !['measurement', 'score', 'relativeScore', 'actualConversation', 'confirmation', 'confirmationError', 'confirmedScore', 'decision', 'error'].includes(key)));
 }
-export function tuningSignature(model, executable, config, baseline, candidates = [baseline]) {
+export function tuningSignature(model, executable, config, baseline, candidates = [baseline], kvMinimumBits) {
   const paths = [...new Set([model.path, executable, model.strataConfig?.path,
     ...(model.files ?? []).map(file => file.path), ...Object.values(model.companions ?? {})].filter(Boolean).map(path => resolve(path)))].sort();
   const files = paths.map(path => { const s = statSync(path); return [path, s.size, s.mtimeMs]; });
   const options = Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'apiKey').sort(([a], [b]) => a.localeCompare(b)));
-  return createHash('sha256').update(JSON.stringify({ algorithm: 'basalt-autotune-v5-balanced-conversations', model: model.id, files, options,
+  return createHash('sha256').update(JSON.stringify({ algorithm: 'basalt-autotune-v7-paired-kv', model: model.id, files, options,
+    kvMinimumBits: kvMinimumBits ?? model.autotune_kv_min_bits ?? 8, contextMinimum: model.autotune_min_context ?? 0,
     baseline: candidateKey(baseline), candidates: candidates.map(candidateKey) })).digest('hex');
 }
 export function validateTuningCheckpoint(data, signature, baseline, budget) {

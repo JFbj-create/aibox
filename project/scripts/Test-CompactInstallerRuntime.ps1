@@ -77,7 +77,7 @@ try {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $taskArchive=Join-Path $ResourceDirectory 'fixture-engine.zip'
   [IO.Compression.ZipFile]::CreateFromDirectory($taskPayload,$taskArchive)
-  $taskManifest=@{version='0.2.46';coreHostRemovals=@('host/dist/obsolete.txt');components=@(@{id='powerinfer';name='中文测试引擎';kind='zip';engine=$true;bundled=$true;defaultSelected=$false;target='engines/powerinfer';downloadBytes=0;assets=@(@{name='fixture-engine.zip';embedded='fixture-engine.zip';size=(Get-Item -LiteralPath $taskArchive).Length;sha256=(Fixture-Hash $taskArchive)})})}
+  $taskManifest=@{version='0.2.47';coreHostRemovals=@('host/dist/obsolete.txt');components=@(@{id='powerinfer';name='中文测试引擎';kind='zip';engine=$true;bundled=$true;defaultSelected=$false;target='engines/powerinfer';downloadBytes=0;assets=@(@{name='fixture-engine.zip';embedded='fixture-engine.zip';size=(Get-Item -LiteralPath $taskArchive).Length;sha256=(Fixture-Hash $taskArchive)})})}
   $taskRootPayload=Join-Path $ResourceDirectory 'fixture-root'
   [void][IO.Directory]::CreateDirectory($taskRootPayload)
   Write-Utf8 (Join-Path $taskRootPayload 'release-marker.txt') '新的桌面版本覆盖已应用'

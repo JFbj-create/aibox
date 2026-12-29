@@ -124,6 +124,19 @@ def overlay(args):
     transfer_asset = asset_zip(resources, 'download-engine-release-fix',
         {name: (transfer_root / name).read_bytes() for name in ('swiftfetch.exe', 'BUILD.json')}, 'engines/swiftfetch')
     manifest['requiredAssets'] = [a for a in manifest['requiredAssets'] if a['id'] != transfer_asset['id']] + [transfer_asset]
+    # Ship the tested paging build alongside the original core for fallback.
+    paging_sha = '9e3eb64625e643db0a48bcd3f29fa9a2523f1aa992e73aefccd53784eb3081c4'
+    paging_name = 'basalt-kv-adaptive-' + paging_sha[:10] + '.exe'
+    paging = Path('F:/balast/engines/gpu-first/bin') / paging_name
+    if digest(paging) != paging_sha:
+        raise SystemExit('Basalt GPU-first binary does not match the reviewed build.')
+    build = dict(version='v0.11.0', binary=paging_name, sha256=paging_sha, clientVersion=manifest['version'])
+    paging_asset = asset_zip(resources, 'basalt-gpu-first', {
+        'bin/' + paging_name: paging.read_bytes(),
+        'bin/' + paging_name + '.kv.json': b'{"gpuFirstPaging":1}',
+        'gpu-first-build.json': json.dumps(build, indent=2).encode('utf8')
+    }, 'engines/basalt')
+    manifest['requiredAssets'] = [a for a in manifest['requiredAssets'] if a['id'] != paging_asset['id']] + [paging_asset]
     value = dict(schema=1, core=expected, coreHostStatus=snapshot_data['hostStatus'],
                  runtimeReceipt=snapshot_data['runtimeReceipt'], finalHostOverlay=repair,
                  corePythonLauncherStatus='The core contains uv launchers; the required overlay replaces both with matching relocatable CPython launchers.',
@@ -131,6 +144,7 @@ def overlay(args):
                  requiredInstallerFixes=snapshot_data.get('requiredInstallerFixes'),
                  finalHostFiles=final_host, removedCoreHostFiles=removals, pythonLauncherOverlay=python_asset,
                  releaseVersion=manifest['version'], desktopLauncherOverlay=desktop_asset, downloadEngineOverlay=transfer_asset,
+                 pagingOverlay=paging_asset, pagingBuild=build,
                  desktopLauncher=dict(file=str(launcher), sha256=digest(launcher)),
                  frontendBuildLog=dict(file=str(Path(args.frontend_build_log)), sha256=digest(Path(args.frontend_build_log))),
                  installOrder=['core', 'remove obsolete core host files', 'required overlays including complete final host', 'selected optional installations'])

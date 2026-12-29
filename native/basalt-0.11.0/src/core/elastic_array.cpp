@@ -4,20 +4,34 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
+#include <unordered_set>
 
 namespace basalt::core {
 
 namespace {
+std::mutex host_maps_mutex;
+std::unordered_set<const uint8_t*> host_maps;
+bool host_mapping(const uint8_t* address) {
+    const std::lock_guard<std::mutex> lock(host_maps_mutex);
+    return host_maps.find(address) != host_maps.end();
+}
+void forget_host_mapping(const uint8_t* address) {
+    const std::lock_guard<std::mutex> lock(host_maps_mutex);
+    host_maps.erase(address);
+}
 // The new bytes are zero before any other stream can read them.
-bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
+cudaError_t clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
     const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, stream);
-    idle = cudaStreamSynchronize(stream) == cudaSuccess;
-    return clear == cudaSuccess && idle;
+    const cudaError_t sync = cudaStreamSynchronize(stream);
+    idle = sync == cudaSuccess;
+    return clear != cudaSuccess ? clear : sync;
 }
 }  // namespace
 
@@ -30,10 +44,10 @@ ElasticArray::~ElasticArray() {
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return;
     for (const Extent& e : extents_) {
-        if (reservoir_) {
+        if (reservoir_ && !host_mapping(base_ + e.off)) {
             if (vmm::unmap_only(base_ + e.off, e.bytes)) reservoir_->give(e.handle);
         } else {
-            vmm::unmap(base_ + e.off, e.bytes, e.handle);
+            if (vmm::unmap(base_ + e.off, e.bytes, e.handle)) forget_host_mapping(base_ + e.off);
         }
     }
     if (!borrowed_) vmm::release_range(base_, reserved_);
@@ -70,7 +84,7 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
         return false;
     }
     bool idle = false;
-    if (!clear_extent(p, bytes, idle)) {
+    if (clear_extent(p, bytes, idle) != cudaSuccess) {
         if (idle) cudaFree(p);
         (void) cudaGetLastError();
         err = "cannot initialize the array";
@@ -177,14 +191,210 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
         done += chunk;
     }
     bool idle = false;
-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+    const cudaError_t cleared = clear_extent(base_ + start, n, idle, (cudaStream_t) stream);
+    if (cleared != cudaSuccess) {
         if (!idle) unusable_ = true;
         else undo();
-        err = "cannot initialize the array's new backing";
+        out_of_memory_ = idle && cleared == cudaErrorMemoryAllocation;
+        err = std::string("cannot initialize the array's new backing: ") + cudaGetErrorString(cleared);
         return false;
     }
     backed_ = want;
     return true;
+}
+
+uint64_t ElasticArray::host_bytes() const {
+    uint64_t n = 0;
+    const std::lock_guard<std::mutex> lock(host_maps_mutex);
+    for (const Extent& e : extents_) if (host_maps.find(base_ + e.off) != host_maps.end()) n += e.bytes;
+    return n;
+}
+
+uint64_t ElasticArray::device_reclaimable(uint64_t bytes) const {
+    if (unusable_ || plain_ || !base_) return 0;
+    uint64_t n = 0;
+    const std::lock_guard<std::mutex> lock(host_maps_mutex);
+    for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it)
+        if (host_maps.find(base_ + it->off) == host_maps.end()) n += it->bytes;
+    return n;
+}
+
+bool ElasticArray::ensure_host(uint64_t bytes, uint64_t keep_free, std::string& err) {
+    out_of_memory_ = false;
+    if (unusable_ || !base_ || plain_ || bytes > reserved_) {
+        err = "the array cannot extend into host memory";
+        return false;
+    }
+    if (bytes <= backed_) return true;
+    const OnDevice on(device_);
+    const uint64_t hg = vmm::host_granularity();
+    const uint64_t n = growth(bytes);
+    if (!hg || gran_ % hg || backed_ % hg || n % hg) {
+        err = "host VMM is unavailable for the array's granularity";
+        return false;
+    }
+    const uint64_t available = basalt::platform::available_memory();
+    if (keep_free > available || n > available - keep_free) {
+        out_of_memory_ = true;
+        err = "not enough physical RAM for new KV pages above the system reserve";
+        return false;
+    }
+    const uint64_t start = backed_;
+    const size_t first = extents_.size();
+    const auto undo = [&] {
+        while (extents_.size() > first) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) { unusable_ = true; return; }
+            forget_host_mapping(base_ + e.off);
+            extents_.pop_back();
+        }
+    };
+    const uint64_t chunk_max = reservoir_ ? gran_ : std::max<uint64_t>(step_, 8ull << 20);
+    for (uint64_t done = 0; done < n;) {
+        const uint64_t chunk = std::min(n - done, chunk_max);
+        const auto h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
+        if (!h) { undo(); err = out_of_memory_ ? "not enough host-mappable RAM for new KV pages" : "cannot map new KV pages in physical RAM"; return false; }
+        extents_.push_back({start + done, chunk, h});
+        {
+            const std::lock_guard<std::mutex> lock(host_maps_mutex);
+            host_maps.insert(base_ + start + done);
+        }
+        done += chunk;
+    }
+    bool idle = false;
+    const cudaError_t cleared = clear_extent(base_ + start, n, idle);
+    if (cleared != cudaSuccess) {
+        if (!idle) unusable_ = true;
+        else undo();
+        out_of_memory_ = idle && cleared == cudaErrorMemoryAllocation;
+        err = std::string("cannot initialize the array's host backing: ") + cudaGetErrorString(cleared);
+        return false;
+    }
+    backed_ = start + n;
+    return true;
+}
+
+uint64_t ElasticArray::promote(uint64_t budget, std::string& err) {
+    if (unusable_ || plain_ || !base_ || budget < gran_) return 0;
+    const OnDevice on(device_);
+    struct Move {
+        Extent* extent;
+        uint8_t* temporary;
+        unsigned long long device;
+    };
+    std::vector<Move> pending;
+    uint64_t planned = 0;
+    cudaError_t copy_error = cudaSuccess;
+    const auto give = [&](unsigned long long h) { if (reservoir_) reservoir_->give(h); else vmm::release(h); };
+    for (auto it = extents_.rbegin(); it != extents_.rend(); ++it) {
+        Extent& e = *it;
+        if (e.bytes > budget - planned || !host_mapping(base_ + e.off)) continue;
+        if (reservoir_ && e.bytes != reservoir_->granule()) continue;
+        uint8_t* const temp = vmm::reserve(e.bytes, gran_);
+        if (!temp) break;
+        bool oom = false;
+        const auto h = reservoir_ ? reservoir_->take(&oom) : vmm::create(e.bytes, &oom);
+        if (!h) { vmm::release_range(temp, e.bytes); break; }
+        if (!vmm::map_handle(temp, e.bytes, h)) { give(h); vmm::release_range(temp, e.bytes); break; }
+        pending.push_back({&e, temp, h});
+        planned += e.bytes;
+        copy_error = cudaMemcpyAsync(temp, base_ + e.off, e.bytes, cudaMemcpyDeviceToDevice);
+        if (copy_error != cudaSuccess || planned == budget) break;
+    }
+    if (pending.empty()) return 0;
+    // All copies finish together before any original address changes its backing.
+    const auto idle = cudaDeviceSynchronize();
+    if (idle != cudaSuccess) {
+        unusable_ = true;
+        err = "waiting for host KV promotion failed";
+        return 0;
+    }
+    const auto cleanup = [&] {
+        for (Move& m : pending) {
+            if (m.temporary) {
+                if (!vmm::unmap_only(m.temporary, m.extent->bytes)) { unusable_ = true; continue; }
+                vmm::release_range(m.temporary, m.extent->bytes);
+                m.temporary = nullptr;
+            }
+            if (m.device) { give(m.device); m.device = 0; }
+        }
+    };
+    if (copy_error != cudaSuccess) {
+        err = "copying host KV pages to GPU failed";
+        cleanup();
+        return 0;
+    }
+    uint64_t moved = 0;
+    for (Move& m : pending) {
+        Extent& e = *m.extent;
+        if (!vmm::unmap_only(m.temporary, e.bytes)) {
+            unusable_ = true; err = "the promotion's temporary mapping stayed mapped"; break;
+        }
+        vmm::release_range(m.temporary, e.bytes);
+        m.temporary = nullptr;
+        if (!vmm::unmap_only(base_ + e.off, e.bytes)) { err = "the original host KV pages stayed mapped"; break; }
+        if (!vmm::map_handle(base_ + e.off, e.bytes, m.device)) {
+            if (!vmm::map_handle(base_ + e.off, e.bytes, e.handle)) {
+                unusable_ = true;
+                err = "the original KV mapping could not be restored";
+            }
+            break;
+        }
+        vmm::release(e.handle);
+        e.handle = m.device;
+        m.device = 0;
+        forget_host_mapping(base_ + e.off);
+        moved += e.bytes;
+    }
+    cleanup();
+    return moved;
+}
+
+uint64_t ElasticArray::demote(uint64_t budget, uint64_t host_reserve, std::string& err) {
+    if (unusable_ || plain_ || !base_ || budget == 0) return 0;
+    const OnDevice on(device_);
+    const cudaError_t ready = cudaDeviceSynchronize();
+    if (ready != cudaSuccess) {
+        err = std::string("waiting to move GPU KV pages failed: ") + cudaGetErrorString(ready);
+        return 0;
+    }
+    uint64_t moved = 0;
+    // Keep the recent, still-growing end resident for the next decode window.
+    for (Extent& e : extents_) {
+        if (host_mapping(base_ + e.off)) continue;
+        if (reservoir_ && reservoir_->owned_pages() <= reservoir_->floor_pages()) break;
+        const uint64_t available = basalt::platform::available_memory();
+        if (host_reserve > available || e.bytes > available - host_reserve) break;
+        uint8_t* const temp = vmm::reserve(e.bytes, gran_);
+        if (!temp) break;
+        bool oom = false;
+        const auto h = vmm::map_host(temp, e.bytes, &oom);
+        if (!h) { vmm::release_range(temp, e.bytes); break; }
+        const auto copy = cudaMemcpyAsync(temp, base_ + e.off, e.bytes, cudaMemcpyDeviceToDevice);
+        const auto idle = cudaDeviceSynchronize();
+        if (copy != cudaSuccess || idle != cudaSuccess) {
+            if (idle == cudaSuccess && vmm::unmap(temp, e.bytes, h)) vmm::release_range(temp, e.bytes);
+            else unusable_ = true;
+            err = std::string("copying GPU KV pages to RAM failed: ") + cudaGetErrorString(copy != cudaSuccess ? copy : idle);
+            return moved;
+        }
+        if (!vmm::unmap_only(temp, e.bytes)) { unusable_ = true; err = "the demotion's temporary mapping stayed mapped"; return moved; }
+        vmm::release_range(temp, e.bytes);
+        if (!vmm::unmap_only(base_ + e.off, e.bytes)) { vmm::release(h); err = "the original GPU KV pages stayed mapped"; return moved; }
+        if (!vmm::map_handle(base_ + e.off, e.bytes, h)) {
+            if (!vmm::map_handle(base_ + e.off, e.bytes, e.handle)) {
+                unusable_ = true; err = "the original GPU KV mapping could not be restored"; return moved;
+            }
+            vmm::release(h);
+            break;
+        }
+        if (reservoir_) reservoir_->give(e.handle); else vmm::release(e.handle);
+        e.handle = h;
+        { const std::lock_guard<std::mutex> lock(host_maps_mutex); host_maps.insert(base_ + e.off); }
+        moved += e.bytes;
+        if (moved >= budget) break;
+    }
+    return moved;
 }
 
 bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& res) {
@@ -234,10 +444,12 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
         extents_.push_back({start + i * gran_, gran_, h});
     }
     bool idle = false;
-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+    const cudaError_t cleared = clear_extent(base_ + start, n, idle, (cudaStream_t) stream);
+    if (cleared != cudaSuccess) {
         if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
         else undo();
-        err = "cannot initialize the array's new backing";
+        out_of_memory_ = idle && cleared == cudaErrorMemoryAllocation;
+        err = std::string("cannot initialize the array's new backing: ") + cudaGetErrorString(cleared);
         return false;
     }
     backed_ = start + n;
@@ -260,11 +472,13 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
     }
     while (!extents_.empty() && extents_.back().off >= bytes) {
         const Extent& e = extents_.back();
-        if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
+        const bool host = host_mapping(base_ + e.off);
+        if (reservoir_ && !host ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
             unusable_ = true;
             break;
         }
-        if (reservoir_) reservoir_->give(e.handle);
+        if (reservoir_ && !host) reservoir_->give(e.handle);
+        if (host) forget_host_mapping(base_ + e.off);
         extents_.pop_back();
     }
     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);

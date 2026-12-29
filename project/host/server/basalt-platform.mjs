@@ -15,12 +15,32 @@ export function createBasaltPlatform({ native, directory, defaultModelDirectory,
   const conversions = createModelConversion({ native, directory: join(directory, 'conversions') });
   const engineState = () => { const value = native.state().engineState; return { ...value, engines: [...value.engines.filter(engine => engine.id !== 'comfyui'), comfy.engineRow()] }; };
   const market = createModelMarket({ directory: join(directory, 'market'), modelDirectory: () => native.clientSettings().modelDirectory || defaultModelDirectory(), onComplete: paths => paths.map(path => native.importModel(path)), beforeRemove: task => { if (native.modelFilesBusy?.()) throw new Error('模型文件正在转换，请等待完成。'); if (native.state().instances.some(i => task.models?.some(m => m.id === i.model))) throw new Error('请先卸载正在使用的模型，再删除下载文件。'); } });
+  async function checkUpdates() {
+    const [result, report] = await Promise.all([native.checkUpdates(), comfy.check()]);
+    const row = comfy.engineRow();
+    return { ...result, engines: [...result.engines, { id: row.id, name: row.name, installed: row.installed, ...report }] };
+  }
+  async function updateAll(auto) {
+    const [checked, report] = auto ? await Promise.all([native.engineManager.checkAll(), comfy.check()]) : [null, comfy.engineRow().update];
+    const row = comfy.engineRow();
+    const includeComfy = row.installed && report?.available && row.job?.state !== 'running';
+    const result = native.engineManager.installAll(includeComfy ? () => {
+      const current = comfy.engineRow();
+      if (current.installed && current.update?.available) comfy.install({update:true});
+    } : null);
+    if (checked) {
+      result.checkedAt = checked.checkedAt;
+      result.checked = [...checked.engines, { id: row.id, name: row.name, installed: row.installed, ...report }];
+    }
+    return result;
+  }
   async function scan(input) {
     const candidates = listModelCandidates(input), main = candidates.filter(f => f.role === 'model'), auxiliary = candidates.filter(f => f.role !== 'model');
     const models = main.slice(0, 200).map(f => { try { return { ...inspectBasaltModel(f.path), status: 'valid' }; } catch (error) { return { ...f, status: 'error', error: error.message }; } });
     return { models, auxiliary, limited: main.length > 200, path: input };
   }
   return {
+    checkUpdates,
     close() { conversions.close(); market.close(); comfy.close(); },
     async handle(req, res, path, method, url) {
       if (!path.startsWith('/api/basalt/')) return false;
@@ -88,8 +108,8 @@ export function createBasaltPlatform({ native, directory, defaultModelDirectory,
         else if (path === '/api/basalt/model-options' && method === 'GET') result = { fields: native.modelOptions(url.searchParams.get('engine')) };
         else if (path === '/api/basalt/engines' && method === 'GET') result = engineState();
         else if (/^\/api\/basalt\/engines\/comfyui\/(settings|check|install)$/.test(path) && method === 'POST') { const action=path.split('/').at(-1);result=action==='check'?await comfy.check():action==='install'?comfy.install():comfy.configure(await readBody(req)); }
-        else if (path === '/api/basalt/engines/update-all' && method === 'POST') result = native.engineManager.installAll();
-        else if (path === '/api/basalt/engines/auto-update' && method === 'POST') result = await native.engineManager.checkAndInstallAll();
+        else if (path === '/api/basalt/engines/update-all' && method === 'POST') result = await updateAll(false);
+        else if (path === '/api/basalt/engines/auto-update' && method === 'POST') result = await updateAll(true);
         else if (/^\/api\/basalt\/engines\/[^/]+\/discover$/.test(path) && method === 'POST') {
           const id=path.split('/')[4],def=engineDefinition(id);if(!def.service)throw new Error('此引擎由客户端直接加载，无需服务模型 ID。');
           result={items:(await native.engineManager.probeService(id)).map(model=>({id:model.id})),endpoint:native.engineManager.config(id).endpoint};

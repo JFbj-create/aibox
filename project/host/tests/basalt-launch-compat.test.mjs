@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createBasaltLaunchAdapter } from '../server/basalt-launch-compat.mjs';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:net';
-import { buildBasaltArgs, basaltStartupFailure, createNativeControl } from '../server/basalt-control.mjs';
+import { buildBasaltArgs, basaltStartupFailure, createNativeControl, requestedBasaltFlags } from '../server/basalt-control.mjs';
 import { basaltFixture } from './helpers/local-basalt.mjs';
 
 const model = { path: 'D:/models/Muse Glimmer.basalt', alias: 'muse-test', architecture: 'museglimmer', max_context: 262144 };
@@ -80,6 +80,20 @@ test('unsupported tuning variables fail instead of measuring a substituted candi
   const { adapt } = rig();
   await assert.rejects(adapt(input({ strictFlags: ['--prefill'] })), /--prefill/);
   assert.equal((await adapt(input())).verified, true);
+});
+
+test('ordinary explicit performance settings and saved overrides cannot silently disappear', async () => {
+  const { adapt } = rig();
+  const options = { vision: 'no', values: { prefill: 8192 } };
+  await assert.rejects(adapt(input({ generatedArgs: buildBasaltArgs(model, options, 18521),
+    strictFlags: requestedBasaltFlags(model, options) })), /--prefill/);
+  const saved = { ...model, launchOverrides: ['ple_row_cache'] };
+  await assert.rejects(adapt(input({ model: saved, strictFlags: requestedBasaltFlags(saved, {}) })), /--ple-row-cache/);
+  assert.throws(() => requestedBasaltFlags({ ...model, architecture: 'qwen4exp', draftModes: ['mtp'] },
+    { values: { drafting: 'dflash2' } }), /草稿权重/);
+  const legacy = { ...model, architecture: 'qwen4exp', draftModes: ['mtp'], drafting_default: false };
+  const args = buildBasaltArgs(legacy, { values: { drafting: 'mtp', spec: 8 } }, 18521);
+  assert.equal(args[args.indexOf('--spec') + 1], '8');
 });
 
 test('invalid values are reported without silently reducing precision or context', async () => {
@@ -186,4 +200,23 @@ test('the controller launches adapted arguments, keeps saved defaults and leaves
   assert.equal(second.state, 'error'); assert.match(second.error, /--kv/);
   assert.equal(controller.state().instances[0].id, before);
   assert.equal(child.exitCode, null); assert.equal(launches, 1);
+});
+
+test('GGUF launch uses options exposed by the actual server build without dropping manual controls', async () => {
+  const { createServerCapabilities } = await import('../server/basalt-launch-compat.mjs');
+  const { buildEngineArgs } = await import('../server/basalt-engines.mjs');
+  let calls = 0;
+  const probe = createServerCapabilities(async program => {
+    calls++;
+    return { stderr: '--model --host --port ' + (program === 'k.exe' ? '--contextsize --parallelrequests N' : '--ctx-size --fit') };
+  });
+  const caps = await probe('llama.cpp', 'l.exe');
+  assert.equal(await probe('llama.cpp', 'l.exe'), caps);
+  assert.equal(calls, 1);
+  const args = buildEngineArgs('llama.cpp', model, { serverCaps: caps, gpuLayers: 'auto', threads: 7 }, 8080);
+  assert.ok(args.includes('--fit') && !args.includes('--fit-target') && !args.includes('--metrics'));
+  assert.equal(args[args.indexOf('--threads') + 1], '7');
+  const k = buildEngineArgs('koboldcpp', model, { parallel: 3, serverCaps: await probe('koboldcpp', 'k.exe') }, 8080);
+  assert.ok(!k.includes('--contbatch'));
+  assert.equal(k[k.indexOf('--parallelrequests') + 1], '3');
 });

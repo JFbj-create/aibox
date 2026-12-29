@@ -18,10 +18,18 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <unordered_map>
 
 namespace basalt::core {
 
 namespace {
+std::mutex trimmed_host_mutex;
+std::unordered_map<const uint8_t*, uint64_t> trimmed_host_bytes;
+uint64_t mapped_host_bytes(const uint8_t* ptr, uint64_t capacity) {
+    const std::lock_guard<std::mutex> lock(trimmed_host_mutex);
+    const auto found = trimmed_host_bytes.find(ptr);
+    return found == trimmed_host_bytes.end() ? capacity : found->second;
+}
 
 struct PrimaryCtxFns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -607,16 +615,53 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
     return true;
 }
 
+uint64_t RamAllocation::trim(uint64_t keep) {
+    if (!data_) return 0;
+    if (!allocation_pinned_) {
+        if (keep >= bytes_) return 0;
+        const uint64_t page = basalt::platform::system_page_size();
+        if (!page) return 0;
+        const uint64_t to = bytes_ / page * page;
+        if (keep % page || to <= keep || !basalt::platform::discard_memory(data_ + keep, to - keep)) return 0;
+        const uint64_t gone = to - keep;
+        bytes_ = keep;
+        return gone;
+    }
+    const uint64_t before = mapped_host_bytes(data_, capacity_);
+    if (keep >= before) return 0;
+    const OnDevice on(vmm_device_);
+    if (cudaDeviceSynchronize() != cudaSuccess) return 0;
+    const uint64_t after = vmm::trim_host(data_, before, keep);
+    bytes_ = std::min(bytes_, after);
+    const uint64_t gone = before - after;
+    if (gone) {
+        {
+            const std::lock_guard<std::mutex> lock(trimmed_host_mutex);
+            trimmed_host_bytes[data_] = after;
+        }
+        std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+        HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared :
+            (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices ? &g_host_vmm_dev[vmm_device_] : nullptr);
+        if (track) track->pinned = track->pinned > gone ? track->pinned - gone : 0;
+    }
+    return gone;
+}
+
 void RamAllocation::reset() {
     if (allocation_pinned_) {
-        vmm::free_host(data_, capacity_);
+        const uint64_t mapped = mapped_host_bytes(data_, capacity_);
+        vmm::free_host(data_, mapped, capacity_);
+        {
+            const std::lock_guard<std::mutex> lock(trimmed_host_mutex);
+            trimmed_host_bytes.erase(data_);
+        }
         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
         HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared
                                           : (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices
                                                  ? &g_host_vmm_dev[vmm_device_]
                                                  : nullptr);
         if (track != nullptr) {
-            track->pinned = track->pinned > capacity_ ? track->pinned - capacity_ : 0;
+            track->pinned = track->pinned > mapped ? track->pinned - mapped : 0;
             if (track->pinned == 0) {
                 track->budget_known = false;
                 track->initial_budget = 0;

@@ -72,9 +72,17 @@ export async function benchmarkRequest(instance, prompt, { fetcher = fetch, sign
   // Use actual uncached prompt work, never total prompt tokens over a cache-hit duration.
   const promptWork = ollama ? promptTokens : timings.prompt_n != null ? Number(timings.prompt_n) : promptTokens - Number(body.usage?.prompt_tokens_details?.cached_tokens || 0);
   if (!(promptWork > 0)) throw new Error('测速提示词全部命中缓存，无法比较预填充速度。');
-  return { promptTokens, outputTokens, prefillMs, generationMs: decodeMs, ttftMs: ttft,
-    prefillTps: promptWork / (prefillMs / 1000), outputTps: (reportedDecodeMs > 0 ? outputTokens : Math.max(1, outputTokens - 1)) / (decodeMs / 1000),
-    timingSource: reportedPromptMs > 0 && reportedDecodeMs > 0 ? 'engine' : 'stream-wall-clock' };
+  const reportedOutputTps = reportedDecodeMs > 0 ? outputTokens / (reportedDecodeMs / 1000) : Infinity;
+  const streamOutputTps = firstToken !== null && lastToken > firstToken ? Math.max(1, outputTokens - 1) / ((lastToken - firstToken) / 1000) : Infinity;
+  // Some engines exclude host stalls and transfers from their decode timer.
+  // Rank the slower measured rate so those gaps cannot become a fake speedup.
+  const outputTps = Math.min(reportedOutputTps, streamOutputTps);
+  return { promptTokens, uncachedPromptTokens: promptWork, outputTokens, prefillMs, generationMs: decodeMs, ttftMs: ttft,
+    elapsedMs: elapsed,
+    ...(Number.isFinite(streamOutputTps) ? { streamOutputTps } : {}),
+    ...(Number.isFinite(reportedOutputTps) ? { reportedOutputTps } : {}),
+    prefillTps: promptWork / (prefillMs / 1000), outputTps,
+    timingSource: reportedPromptMs > 0 && reportedDecodeMs > 0 ? outputTps < reportedOutputTps ? 'engine+stream-wall-clock' : 'engine' : 'stream-wall-clock' };
 }
 
 export async function measureEngine(instance, { fetcher, signal, rounds = 2, profiles = [0, 1], onProgress = () => {} }) {

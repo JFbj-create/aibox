@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { releaseList, updateCheckError } from './basalt-release-check.mjs';
 
-export const CLIENT_REPO = 'JFbj-create/Basalt-';
+export const CLIENT_REPO = 'JFbj-create/aibox';
 export const ENGINE_REPO = 'jesdga95/basalt';
 // Public transport only. Release metadata, hashes and signatures come from the upstream repositories.
 export const DOWNLOAD_MIRRORS = ['https://gh-proxy.org/', 'https://gh-proxy.com/'];
@@ -18,6 +18,37 @@ export function compareVersions(left, right) {
   if (!a || !b) return null;
   for (let index = 0; index < 3; index++) if (a[index] !== b[index]) return Math.sign(a[index] - b[index]);
   return 0;
+}
+// CLI releases use numbered builds, npm-scoped tags and engine-specific suffixes.
+export function compareEngineVersions(left, right) {
+  const build = value => /^b(\d+)$/i.exec(value || '');
+  if (build(left) && build(right)) return Math.sign(+build(left)[1] - +build(right)[1]);
+  const parse = value => /(?:^v?|@)(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?$/.exec(String(value || '').trim().replace(/\+[\w.-]+$/, ''));
+  const a = parse(left), b = parse(right);
+  if (!a || !b) return null;
+  for (let n = 1; n <= 3; n++) if (+a[n] !== +b[n]) return Math.sign(+a[n] - +b[n]);
+  if (a[4] === b[4]) return 0;
+  if (!a[4] || !b[4]) return !a[4] ? 1 : -1;
+  // poly.4-hotfix fixes build 4. It must never outrank build 18 just
+  // because the second field contains nonnumeric characters.
+  const suffix = value => value.replace(/^((?:poly|ada)\.\d+)-hotfix(?=\.|$)/, '$1.hotfix').split('.');
+  const x = suffix(a[4]), y = suffix(b[4]);
+  for (let n = 0; n < Math.max(x.length, y.length); n++) {
+    if (x[n] === y[n]) continue;
+    if (x[n] === undefined || y[n] === undefined) return x[n] === undefined ? -1 : 1;
+    const nx = /^\d+$/.test(x[n]), ny = /^\d+$/.test(y[n]);
+    if (nx !== ny) return nx ? -1 : 1;
+    if (nx && +x[n] === +y[n]) continue;
+    return nx ? Math.sign(+x[n] - +y[n]) : x[n] < y[n] ? -1 : 1;
+  }
+  return 0;
+}
+export function updateDecision(installed, current, version) {
+  const cmp = compareEngineVersions(version, current);
+  const available = !installed || cmp === 1;
+  const message = available ? '' : cmp === null ? '无法确认有新版，未下载。请检查本机和发布版本。'
+    : cmp === 0 ? '当前引擎已是最新版本，无需下载。' : '当前引擎版本更高，已跳过下载。';
+  return { current, version, available, comparisonKnown: cmp !== null, message };
 }
 export async function latestRelease(repo, { fetcher = fetch, signal } = {}) {
   const releases = await releaseList(repo, { fetcher, signal });
@@ -35,16 +66,16 @@ export function engineAsset(release, arch = process.arch, repo = ENGINE_REPO) {
   if (!Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 2 * 1024 ** 3) throw new Error('引擎包大小无效。');
   return { ...asset, sha256: digest };
 }
-export async function checkBasaltUpdates({ appVersion, engineVersion, appUpdater = null, fetcher = fetch }) {
+export async function checkBasaltUpdates({ appVersion, engineVersion, engineInstalled = !!engineVersion, appUpdater = null, fetcher = fetch }) {
   async function row(repo, installedVersion, engine) {
     const base = { installedVersion, canInstall: false };
     try {
       const release = await latestRelease(repo, { fetcher });
       if (!release) return { ...base, status: 'no-releases', message: `${repo} 尚未发布正式版本。` };
       const releaseUrl = `https://github.com/${repo}/releases/tag/${encodeURIComponent(release.tag_name)}`;
-      const newer = installedVersion ? compareVersions(release.tag_name, installedVersion) : 1;
+      const newer = engine && !engineInstalled ? 1 : compareVersions(release.tag_name, installedVersion);
       if (newer === null) return { ...base, status: 'unavailable', latestVersion: release.tag_name, releaseUrl, message: '当前版本号无法比较。' };
-      if (newer <= 0) return { ...base, status: 'current', latestVersion: release.tag_name, releaseUrl, message: `${engine ? 'Basalt 引擎' : 'Basalt 客户端'}已是最新版本。` };
+      if (newer <= 0) return { ...base, status: 'current', latestVersion: release.tag_name, releaseUrl, message: `${engine ? 'Basalt 引擎' : 'aibox 客户端'}已是最新版本。` };
       if (engine) engineAsset(release);
       else {
         if (!appUpdater || appUpdater.unavailable) return { ...base, status: 'available', latestVersion: release.tag_name, releaseUrl, message: '新版本已发布，请从桌面客户端执行更新。' };
@@ -52,7 +83,7 @@ export async function checkBasaltUpdates({ appVersion, engineVersion, appUpdater
         if (!checked.available || compareVersions(checked.version, release.tag_name) !== 0) throw new Error('此版本的客户端更新清单尚未就绪，请稍后重试。');
       }
       return { ...base, canInstall: true, status: 'available', latestVersion: release.tag_name, releaseUrl,
-        message: `${engine ? 'Basalt 引擎' : 'Basalt 客户端'} ${release.tag_name} 可用。点击更新后在后台下载。` };
+        message: `${engine ? 'Basalt 引擎' : 'aibox 客户端'} ${release.tag_name} 可用。点击更新后在后台下载。` };
     } catch (error) { return { ...base, status: 'error', message: updateCheckError(error) }; }
   }
   const [strata, engine] = await Promise.all([row(CLIENT_REPO, appVersion, false), row(ENGINE_REPO, engineVersion, true)]);
@@ -170,12 +201,13 @@ export async function preparePython(root, { enginesDirectory, fetcher, signal, o
     await runExecutable(uv, ['sync', '--frozen', '--no-dev', '--project', root], { cwd: root, env: { ...process.env, UV_LINK_MODE: 'copy' }, windowsHide: true, timeout: 900000, signal, maxBuffer: 4 * 1024 ** 2 });
   } catch (error) { throw new Error(`引擎 Python 环境准备失败，已保留原版本。${String(error.stderr || error.message).slice(-1500)}`); }
 }
-export async function installEngine({ enginesDirectory, previousExecutable, installedVersion, fetcher = fetch, signal, onProgress = () => {}, extractArchive = extract, runExecutable = execute, repo = ENGINE_REPO, selectedRelease = null }) {
+export async function installEngine({ enginesDirectory, previousExecutable, dependencyExecutable, installedVersion, fetcher = fetch, signal, onProgress = () => {}, extractArchive = extract, runExecutable = execute, repo = ENGINE_REPO, selectedRelease = null }) {
   if (process.platform !== 'win32') throw new Error('当前自动安装包仅适用于 Windows。');
   const release = selectedRelease ?? await latestRelease(repo, { fetcher, signal });
   if (!release) throw new Error('Basalt 引擎尚未发布正式版本。');
-  const comparison = compareVersions(release.tag_name, installedVersion);
-  if (installedVersion && comparison !== null && comparison <= 0) return { current: true, version: installedVersion, executable: previousExecutable };
+  const decision = updateDecision(!!(previousExecutable || installedVersion), installedVersion, release.tag_name);
+  if (!decision.available) return { current: true, message: decision.message, version: installedVersion, executable: previousExecutable };
+  previousExecutable ||= dependencyExecutable;
   const asset = engineAsset(release, process.arch, repo);
   await mkdir(enginesDirectory, { recursive: true });
   const nonce = randomUUID(), stage = join(enginesDirectory, `.staging-${nonce}`), archive = join(enginesDirectory, `.download-${nonce}.zip`);
@@ -214,7 +246,7 @@ export async function installEngine({ enginesDirectory, previousExecutable, inst
     // only an optional commit. The verified asset above identifies the fork.
     const ada = repo === 'KurrynDev13/Basalt-Ada' && /^v?(\d+\.\d+\.\d+)-ada\.\d+$/.exec(release.tag_name);
     const reportedVersion = ada ? /^(?:basalt\s+)?v?(\d+\.\d+\.\d+(?:-ada\.\d+)?)(?:\s+\([a-f0-9]+(?:-dirty)?\))?\s*$/im.exec(output)?.[1] : null;
-    const matchesVersion = ada ? reportedVersion === ada[1] || reportedVersion === release.tag_name.replace(/^v/, '') : output.includes(release.tag_name.replace(/^v/, ''));
+    const matchesVersion = ada ? reportedVersion === ada[1] || reportedVersion === release.tag_name.replace(/^v/, '') : compareEngineVersions(/(?:^|\s)v?(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?=\s|$)/m.exec(output)?.[1], release.tag_name) === 0;
     if (!matchesVersion) throw new Error('新引擎未返回预期版本号，已保留原版本。');
     if (await exists(join(root, 'pyproject.toml'))) {
       try { await runExecutable(candidate, ['doctor'], { cwd: root, windowsHide: true, timeout: 60000, signal, maxBuffer: 1024 ** 2 }); }

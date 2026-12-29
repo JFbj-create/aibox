@@ -31,6 +31,8 @@ test('tuning signature changes when the candidate sweep changes, even if its bas
     const first = tuningSignature(model, exe, {}, one, [one, two]);
     const changedSweep = tuningSignature(model, exe, {}, one, [one, { ...baseline, threads: 12 }]);
     assert.notEqual(first, changedSweep);
+    assert.notEqual(first,tuningSignature({...model,autotune_min_context:131072},exe,{},one,[one,two]));
+    assert.notEqual(first,tuningSignature({...model,autotune_kv_min_bits:4},exe,{},one,[one,two]));
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

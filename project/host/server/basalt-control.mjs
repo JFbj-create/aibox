@@ -7,11 +7,11 @@ import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { NATIVE_FIELDS } from './native-settings.mjs';
 import { QWEN4_ARCH } from './qwen4.mjs';
-import { checkBasaltUpdates, installEngine } from './basalt-updates.mjs';
+import { checkBasaltUpdates, compareVersions } from './basalt-updates.mjs';
 import { resolveModelFiles, discoverCompanions, companionFiles, discoverStrataConfig } from './basalt-model-files.mjs';
 import { contextTokens, MODEL_OPTION_FIELDS, validateModelOptions } from './basalt-model-options.mjs';
 import { createEngineManager, recommendEngine, engineDefinition, ENGINE_DEFINITIONS, buildEngineArgs, strataLauncher, radianceLauncher, powerInferLauncher } from './basalt-engines.mjs';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { connectServiceEngine } from './basalt-service-engine.mjs';
 import { createMagnitudeManager } from './basalt-magnitude.mjs';
 import { modelEngineCompatibility, preferredModelEngine } from './basalt-engine-compatibility.mjs';
@@ -22,16 +22,31 @@ import { effectiveContext, modelContext, validModelContext } from './basalt-cont
 import { measureEngine } from './basalt-tune-benchmark.mjs';
 import { tuningCandidates, tuningPolicy, TUNING_PROFILES, scoreMeasurements, comparisonDecision, throughputScore, balancedScore, confirmationCandidates, refineCandidates, candidateKey, medianMeasurement } from './basalt-autotune.mjs';
 import { tuningSignature, validateTuningCheckpoint, restorableConfirmations } from './basalt-tune-checkpoint.mjs';
-import { basaltKvFloor, isKvMemoryFailure, recoveryCandidates, smallerKvFloor } from './basalt-memory.mjs';
+import { basaltKvFloor, basaltKvCapacity, basaltKvPlacement, isKvMemoryFailure, recoveryCandidates, smallerKvFloor, smallerPrefillAfterGpuFailure, strataPromptMemoryRecovery } from './basalt-memory.mjs';
 import { isBasaltFamily, engineHardwareIssue, kvCapability } from './basalt-engine-catalog.mjs';
 import { optionalEngineLauncher } from './basalt-optional-engines.mjs';
 import { planBasaltKvPlacement } from './basalt-kv-placement.mjs';
-import { createBasaltLaunchAdapter } from './basalt-launch-compat.mjs';
+import { createBasaltLaunchAdapter, createServerCapabilities } from './basalt-launch-compat.mjs';
 
 const read = (file, fallback = {}) => { try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return fallback; } };
 const DEFAULT_CONTEXT = 131072;
 const defaults = { port: 8080, gpu: '0', kv: 'nvfp4', kv_pool: 16384, max_context: DEFAULT_CONTEXT, max_running: 2, spec: 8, drafter: 'auto', prefill: 'auto', resident_budget_gib: 14, checkpoint_pool_mib: 256, ple_row_cache: 131072, vram_reserve_mib: 512, ram_reserve_mib: 0, reasoning_effort: 'high', answer_room: 'auto', vision_default: true, vision_mode: 'dynamic', conversation_cache_mib: 2048, conversation_cache_slots: 6, conversation_cache_disk_mib: 16384, conversation_cache_min_free_mib: 2560, conversation_cache_disk_min_tokens: 8192, drafting_default: true };
-const fieldMap = { effort: 'reasoning_effort', parallel: 'max_running', vram_reserve_mib: 'vram_reserve_mib', kv_resident: 'kv_resident', drafting: 'drafter', q4_mtp: 'drafter' };
+const fieldMap = { effort: 'reasoning_effort', parallel: 'max_running', vram_reserve_mib: 'vram_reserve_mib', kv_resident: 'kv_resident', drafting: 'drafter', q4_mtp: 'drafter', prefill_cpu_share: 'prefill_cpu_share', pool_workers: 'pool_workers', pool_affinity: 'pool_affinity', mtp_window: 'mtp_window', ple_inflight: 'ple_inflight', adapt_swaps: 'adapt_swaps' };
+const launchFlags = { prefill: '--prefill', spec: '--spec', drafting: '--drafter', q4_mtp: '--drafter', ple_row_cache: '--ple-row-cache', adapt_every: '--adapt-every', prefill_cpu_share: '--prefill-cpu-share', pool_workers: '--pool-workers', pool_affinity: '--pool-affinity', mtp_window: '--mtp-window', ple_inflight: '--ple-inflight', adapt_swaps: '--adapt-swaps', kv_resident: '--kv-resident', resident_budget_gib: '--resident-budget-gib', checkpoint_pool_mib: '--checkpoint-pool-mib', vram_reserve_mib: '--vram-reserve-mib', ram_reserve_mib: '--ram-reserve-mib' };
+export function requestedBasaltFlags(model, options) {
+  const tuned = model.autotune?.[options.engine ?? model.engine ?? 'basalt']?.values ?? {};
+  const keys = new Set([...(model.launchOverrides ?? []), ...Object.keys(tuned),
+    ...Object.entries(options.values ?? {}).filter(([, value]) => value != null).map(([key]) => key)]);
+  const flags = new Set([...keys].map(key => launchFlags[key]).filter(Boolean));
+  const drafting = options.values?.drafting ?? options.values?.q4_mtp ?? tuned.drafting ?? tuned.q4_mtp
+    ?? (keys.has('drafting') || keys.has('q4_mtp') ? model.drafter : null);
+  if (drafting != null && drafting !== 'auto') flags.add('--spec');
+  if (model.architecture === 'qwen4exp' && Array.isArray(model.draftModes)
+      && ['mtp', 'dmtp', 'dflash2'].includes(drafting) && !model.draftModes.includes(drafting)) {
+    throw new Error(`此模型没有可用的 ${drafting} 草稿权重，请选择模型实际支持的草稿模式。`);
+  }
+  return [...flags];
+}
 const extraFields = [
   { id: 'prefill', label: '提示词预填充批量', group: 'Serving', type: 'string', hint: '填写 auto 自动分配，或 128 到 1048576 的整数。' },
   { id: 'max_context', label: '上下文长度', group: 'GPU & memory', type: 'number', min: 1024, max: 1048576, hint: '每次加载模型时分配的上下文容量。更长的上下文需要更多内存。' },
@@ -39,6 +54,15 @@ const extraFields = [
   { id: 'kv_pool', label: '共享上下文缓存保底词元数', group: 'GPU & memory', type: 'number', min: 1024, max: 1048576, hint: '启动时为所有对话共享的 KV 缓存保留空间；这是显存保底，不会降低所选上下文长度。' },
   { id: 'resident_budget_gib', label: '内存专家缓存（GiB）', group: 'GPU & memory', type: 'number', min: 0, max: 1024, hint: '为专家缓存设置的内存预算。请为系统和其他应用保留足够内存。' },
   { id: 'spec', label: '推测解码词元数', group: 'Serving', type: 'number', min: 0, max: 64, hint: '每步尝试预测的词元数，设为 0 时停用。速度取决于模型和设备。' },
+  { id: 'prefill_cpu_share', label: '预填充 CPU 分担比例', group: 'Serving', type: 'number', min: 0, max: 1, hint: '0 表示由 GPU 计算流式专家，1 表示全部交给 CPU。留空使用引擎默认值。' },
+  { id: 'pool_workers', label: 'CPU 专家工作线程', group: 'Serving', type: 'number', min: 1, max: 512, hint: '留空由引擎按物理核心自动选择；更多线程不一定更快。' },
+  { id: 'pool_affinity', label: 'CPU 核心选择', group: 'Serving', type: 'enum', choices: ['auto', 'all', 'p-cores'], hint: 'auto 自动选择，all 使用所有物理核心，p-cores 优先性能核心。' },
+  { id: 'mtp_window', label: 'MTP 注意力窗口', group: 'Serving', type: 'number', min: 0, max: 1048576, hint: '只影响草稿层；0 使用全部上下文，不改变主模型上下文。' },
+  { id: 'ple_inflight', label: 'PLE 并行读取数', group: 'Serving', type: 'number', min: 1, max: 4096, hint: '控制 PLE 表的并行读取，实际收益取决于磁盘。' },
+  { id: 'adapt_swaps', label: '专家缓存每轮交换数', group: 'Serving', type: 'number', min: 0, max: 65536, hint: '0 停用专家交换；过大的值会增加传输开销。' },
+  { id: 'kv_resident', label: '显存 KV 驻留词元数', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '0 自动调度：优先显存，长上下文容量不足时验证内存分层；正值指定流式 KV 驻留窗口。Qwen 专家架构至少需要 20480，具体下限由引擎检查。' },
+  { id: 'ram_reserve_mib', label: '系统内存预留（MiB）', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '为系统和缓存增长保留内存。0 会关闭原生内存保护，可能导致换页变慢。' },
+  { id: 'checkpoint_pool_mib', label: '对话检查点预算（MiB）', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '用于复用已读取的对话状态；过小可能无法保存检查点，过大会挤占专家缓存。' },
 ];
 export function buildBasaltArgs(model, options, port, { includeExtraArgs = true, omitFlags = [] } = {}) {
   const m = { ...defaults, ...model };
@@ -56,7 +80,7 @@ export function buildBasaltArgs(model, options, port, { includeExtraArgs = true,
   const omitted = new Set(omitFlags);
   const put = (name, value) => { if (!omitted.has(name) && value !== undefined && value !== null && value !== '') args.push(name, String(value)); };
   put('--gpu', m.gpu);
-  put('--kv', options.kv ?? m.kv);
+  put('--kv', options.values?.kv ?? options.kv ?? m.kv);
   put('--kv-resident', m.kv_resident);
   if (!Number(m.kv_resident)) put('--kv-pool', basaltKvFloor(options.context ?? m.max_context, m.kv_pool));
   put('--max-context', options.context ?? m.max_context);
@@ -65,15 +89,16 @@ export function buildBasaltArgs(model, options, port, { includeExtraArgs = true,
   args.push('--fit-max-tokens');
   put('--max-running', Math.max(1, Math.min(6, Number(placement?.activeSlots ?? options.parallel ?? m.max_running) || 1)));
   if (placement) args.push('--mmap-experts', '--resident-cpu-experts');
-  const drafting = options.values?.drafting ?? options.values?.q4_mtp ?? m.drafter;
+  const drafting = options.kvPlacement?.autoDrafter ?? options.values?.drafting ?? options.values?.q4_mtp ?? m.drafter;
   // Qwen4's GGUF blocks cannot serve as a native drafter. Other architectures
   // may store their draft tensors in the main pool instead of side sections.
   const noDraft = m.architecture === 'qwen4exp' && Array.isArray(m.draftModes) && (!m.draftModes.length || ['mtp', 'dmtp', 'dflash2'].includes(drafting) && !m.draftModes.includes(drafting));
-  if (noDraft || drafting === 'off' || m.drafting_default === false) put('--spec', 0);
+  const explicitDraft = options.values?.drafting ?? options.values?.q4_mtp ?? tunedValues.drafting ?? tunedValues.q4_mtp;
+  if (noDraft || drafting === 'off' || m.drafting_default === false && explicitDraft == null) put('--spec', 0);
   else { if (['mtp', 'dmtp', 'dflash2'].includes(drafting)) put('--drafter', drafting); put('--spec', m.spec); }
   const visionOn = options.vision === undefined ? m.vision_default !== false : ['yes', 'on', 'gpu', 'cpu'].includes(String(options.vision).toLowerCase());
   const launchVramReserve = Math.max(256, Number(m.vram_reserve_mib) || defaults.vram_reserve_mib);
-  for (const [key, flag] of Object.entries({ prefill: '--prefill', ram_reserve_mib: '--ram-reserve-mib', resident_budget_gib: '--resident-budget-gib', checkpoint_pool_mib: '--checkpoint-pool-mib', ple_row_cache: '--ple-row-cache', vram_reserve_mib: '--vram-reserve-mib', adapt_every: '--adapt-every', reasoning_effort: '--reasoning-effort', answer_room: '--answer-room' })) put(flag, key === 'vram_reserve_mib' ? launchVramReserve : m[key]);
+  for (const [key, flag] of Object.entries({ prefill: '--prefill', prefill_cpu_share: '--prefill-cpu-share', pool_workers: '--pool-workers', pool_affinity: '--pool-affinity', mtp_window: '--mtp-window', ple_inflight: '--ple-inflight', adapt_swaps: '--adapt-swaps', ram_reserve_mib: '--ram-reserve-mib', resident_budget_gib: '--resident-budget-gib', checkpoint_pool_mib: '--checkpoint-pool-mib', ple_row_cache: '--ple-row-cache', vram_reserve_mib: '--vram-reserve-mib', adapt_every: '--adapt-every', reasoning_effort: '--reasoning-effort', answer_room: '--answer-room' })) put(flag, key === 'vram_reserve_mib' ? launchVramReserve : m[key]);
   if (visionOn) put('--vision', ['dynamic', 'cpu'].includes(m.vision_mode) ? m.vision_mode : 'dynamic');
   for (const [key, flag] of Object.entries({ conversation_cache_mib: '--conversation-cache-mib', conversation_cache_slots: '--conversation-cache-slots', conversation_cache_min_free_mib: '--conversation-cache-min-free-mib', conversation_cache_disk_mib: '--conversation-cache-disk-mib', conversation_cache_disk_min_tokens: '--conversation-cache-disk-min-tokens' })) put(flag, m[key]);
   const cacheDir = m.conversation_cache_dir || process.env.BASALT_CONVERSATION_CACHE_DIR;
@@ -104,6 +129,10 @@ export function basaltModelReady(health, metrics) {
   return health?.loading !== true && health?.loaded !== false
     && !['starting', 'loading', 'unloaded', 'error'].includes(health?.status)
     && !['loading', 'unloaded', 'error'].includes(metrics?.live?.state);
+}
+
+function contextCapacity(metrics, selected) {
+  return basaltKvPlacement(metrics, selected);
 }
 
 export function basaltStartupFailure(log = '') {
@@ -183,9 +212,10 @@ async function stopTree(child) {
   await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 15000))]);
 }
 
-export function createNativeControl({ directory, changed = () => {}, hardwareProbe = () => [], gpuMemoryProbe = liveGpuMemory, modelsDirectory = () => '', fetcher = fetch, spawnProcess = spawn, runCommand = promisify(execFile), appUpdater = null, beforeUpdate = async () => {}, afterUpdate = async () => {}, requests = () => [], engineInstaller = installEngine, magnitudeManagerFactory = createMagnitudeManager } = {}) {
+export function createNativeControl({ directory, changed = () => {}, hardwareProbe = () => [], gpuMemoryProbe = liveGpuMemory, modelsDirectory = () => '', fetcher = fetch, spawnProcess = spawn, runCommand = promisify(execFile), appUpdater = null, beforeUpdate = async () => {}, afterUpdate = async () => {}, requests = () => [], engineInstaller = null, magnitudeManagerFactory = createMagnitudeManager, launchStrata = strataLauncher } = {}) {
   mkdirSync(directory, { recursive: true });
   const adaptBasaltLaunch = createBasaltLaunchAdapter(runCommand);
+  const serverCapabilities = createServerCapabilities(runCommand);
   const legacyFile = process.env.BASALT_CONFIG || join(process.env.APPDATA || '', 'BasaltLauncher', 'config.json');
   const legacy = read(legacyFile);
   const file = join(directory, 'basalt-models.json');
@@ -231,7 +261,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     if (m.engine === 'strata' && m.strataConfig?.variant === 'q4_lite' && !engineManager.config('strata').variant && !engineManager.config('strata').executable) engineManager.save('strata', { variant: 'q4_lite' });
     persist(); emit(); return structuredClone(m);
   }
-  const fields = [...NATIVE_FIELDS.filter(f => f.id in fieldMap).map(f => ({ ...f, supported: true, ...(f.id === 'effort' ? { hint: '未在请求中指定时使用的推理强度，实际行为由模型和 Basalt 引擎决定。' } : {}), ...(f.id === 'drafting' ? { choices: ['auto', 'mtp', 'dmtp', 'dflash2', 'off'], hint: 'Basalt 的草稿解码方式。自动使用模型包提供的草稿层，关闭时只运行主模型。可用方式由模型包中的草稿组件决定。' } : {}), ...(f.id === 'q4_mtp' ? { hint: '使用模型包中的 MTP 草稿层，实际支持范围与内存开销由模型和 Basalt 引擎决定。' } : {}) })), ...extraFields.map(f => ({ ...f, supported: true }))];
+  const fields = [...NATIVE_FIELDS.filter(f => f.id in fieldMap && !extraFields.some(extra => extra.id === f.id)).map(f => ({ ...f, supported: true, ...(f.id === 'effort' ? { hint: '未在请求中指定时使用的推理强度，实际行为由模型和 Basalt 引擎决定。' } : {}), ...(f.id === 'drafting' ? { choices: ['auto', 'mtp', 'dmtp', 'dflash2', 'off'], hint: 'Basalt 的草稿解码方式。自动使用模型包提供的草稿层，关闭时只运行主模型。可用方式由模型包中的草稿组件决定。' } : {}), ...(f.id === 'q4_mtp' ? { hint: '使用模型包中的 MTP 草稿层，实际支持范围与内存开销由模型和 Basalt 引擎决定。' } : {}) })), ...extraFields.map(f => ({ ...f, supported: true }))];
   const currentModelsDirectory = () => saved.preferences.modelDirectory || modelsDirectory();
   const findModel = id => { const m = saved.models.find(m => m.id === id); if (!m) throw new Error('找不到这个 Basalt 模型，请重新选择。'); return { ...defaults, ...m }; };
   const enginePath = () => {
@@ -303,26 +333,30 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     return i;
   }
   function state() {
-    const sizes = saved.models.map(m => { let bytes = 0; try { bytes = statSync(m.path).size; } catch {} return { id: m.id, model: 'Balanced', label: m.name, displayName: m.name, custom: true, about: m.path, installed: modelStatus(m).ready, files_on_disk: modelStatus(m).ready, download_gb: 0, ram_needed_gb: m.resident_budget_gib ?? 0, experts_gb: 0, format: m.format ?? (/\.gguf$/i.test(m.path) ? 'gguf' : 'basalt'), images: m.vision_default !== false, on_this_pc: modelStatus(m).ready ? 'Ready' : 'Missing files', qwen4: { build: 'Balanced', contexts: [8192, 32768, 65536, 131072, 196608, 262144, 393216, 524288, 1048576], engine_exists: true, engine_images: true, kv: m.kv ?? defaults.kv, kv_choices: ['nvfp4', 'int8', 'fp16'], kv_default: m.kv ?? defaults.kv, dflash2_note: 'Basalt 适配尚未验证 DFlash2，请先使用自动或 MTP。', mtp_available: true, mtp_default: m.drafter !== 'off', parallel_ready: true, parallel_choices: [1, 2, 3, 4, 5, 6], parallel_max: 6 } }; });
+    // The monitor may request multiple snapshots per second during prefill.
+    // Check each model once per snapshot, not once for each dashboard field.
+    const statuses = new Map(saved.models.map(m => [m, modelStatus(m)]));
+    const rows = instances.size ? requests() : [];
+    const sizes = saved.models.map(m => { return { id: m.id, model: 'Balanced', label: m.name, displayName: m.name, custom: true, about: m.path, installed: statuses.get(m).ready, files_on_disk: statuses.get(m).ready, download_gb: 0, ram_needed_gb: m.resident_budget_gib ?? 0, experts_gb: 0, format: m.format ?? (/\.gguf$/i.test(m.path) ? 'gguf' : 'basalt'), images: m.vision_default !== false, on_this_pc: statuses.get(m).ready ? 'Ready' : 'Missing files', qwen4: { build: 'Balanced', contexts: [8192, 32768, 65536, 131072, 196608, 262144, 393216, 524288, 1048576], engine_exists: true, engine_images: true, kv: m.kv ?? defaults.kv, kv_choices: ['nvfp4', 'int8', 'fp16'], kv_default: m.kv ?? defaults.kv, dflash2_note: 'Basalt 适配尚未验证 DFlash2，请先使用自动或 MTP。', mtp_available: true, mtp_default: m.drafter !== 'off', parallel_ready: true, parallel_choices: [1, 2, 3, 4, 5, 6], parallel_max: 6 } }; });
     let engine = ''; try { engine = engineManager.executable('basalt') || enginePath(); } catch {}
-    const engineVersion = readyInstances().find(i => !i.engine || isBasaltFamily(i.engine))?.metrics?.engine?.version ?? /[\\/]v([0-9.]+)[\\/]/.exec(engine)?.[1] ?? null;
-    const installedEngineVersion = engineManager.config('basalt').version || saved.engineVersion || engineVersion;
+    const engineVersion = readyInstances().find(i => !i.engine || i.engine === 'basalt')?.metrics?.engine?.version ?? /[\\/]v([0-9.]+)[\\/]/.exec(engine)?.[1] ?? null;
     const engineState = engineManager.state();
     const basaltRow = engineState.engines.find(e => e.id === 'basalt');
+    const installedEngineVersion = basaltRow?.version || (saved.engine === engine && saved.engineVersion) || engineVersion || null;
     if (basaltRow && installedEngineVersion) basaltRow.version = installedEngineVersion;
-    return { backend: 'basalt', engineState, available: true, checking: false, packaged: false, repo: dirname(engine || file), version: process.env.STRATA_APP_VERSION || '0.2.46', summary: 'Basalt · Engine Basalt', error: null, engine: { usable: !!engine, version: installedEngineVersion, notice: engine ? null : '未找到 Basalt 引擎' }, visionReader: true, downloadDirectory: currentModelsDirectory(),
+    return { backend: 'basalt', engineState, available: true, checking: false, packaged: false, repo: dirname(engine || file), version: process.env.STRATA_APP_VERSION || '0.2.47', summary: 'aibox · Engine Basalt', error: null, engine: { usable: !!engine, version: installedEngineVersion, notice: engine ? null : '未找到 Basalt 引擎' }, visionReader: true, downloadDirectory: currentModelsDirectory(),
       catalog: { families: [{ family: 'qwen4-35b-a3b', title: 'Qwen4-35B-A3B', about: 'Basalt 本地模型', experimental: false, images: true, sizes }], contexts: [8192, 32768, 65536, 131072, 196608, 262144, 393216, 524288, 1048576], recommendation: { family: 'qwen4-35b-a3b', model: sizes[0]?.id, context: saved.models[0]?.max_context ?? DEFAULT_CONTEXT, why: '' }, context_note: '' },
-      installed: { models: saved.models.map(m => ({ model: m.id, model_name: m.name, custom: true, base_family: 'qwen4-35b-a3b', base_model: 'Balanced', display_name: m.name, custom_bytes: m.file_bytes, config: file, ready: modelStatus(m).ready, missing_files: [...modelStatus(m).missing, ...modelStatus(m).changed], context: m.max_context, contextChosen: m.contextExplicit === true, kv: m.kv, visionPrepared: m.visionPrepared !== false, visionChosen: m.visionChosen === true, visionEnabled: [...instances.values()].find(i => i.model === m.id && i.status === 'ready')?.vision ?? m.vision_default !== false, lingMtp: m.drafter === 'off' ? 'off' : m.drafter === 'auto' ? 'auto' : 'on', drafting: m.drafter ?? 'auto', draftLayer: m.drafting_default !== false && m.drafter !== 'off' })), data_folder: currentModelsDirectory(), engine: { version: installedEngineVersion } },
+      installed: { models: saved.models.map(m => ({ model: m.id, model_name: m.name, custom: true, base_family: 'qwen4-35b-a3b', base_model: 'Balanced', display_name: m.name, custom_bytes: m.file_bytes, config: file, ready: statuses.get(m).ready, missing_files: [...statuses.get(m).missing, ...statuses.get(m).changed], context: m.max_context, contextChosen: m.contextExplicit === true, kv: m.kv, visionPrepared: m.visionPrepared !== false, visionChosen: m.visionChosen === true, visionEnabled: [...instances.values()].find(i => i.model === m.id && i.status === 'ready')?.vision ?? m.vision_default !== false, lingMtp: m.drafter === 'off' ? 'off' : m.drafter === 'auto' ? 'auto' : 'on', drafting: m.drafter ?? 'auto', draftLayer: m.drafting_default !== false && m.drafter !== 'off' })), data_folder: currentModelsDirectory(), engine: { version: installedEngineVersion } },
       hardware: { ram_gb: 0, gpus: hardwareProbe().map(g => ({ ...g, name: g.name ?? `GPU ${g.index}`, usable: true })) }, fields,
       instances: [...instances.values()].map(({ key, ...instance }) => {
-        const active = requests().filter(request => request.instanceId === instance.id && ['queued', 'generating'].includes(request.state));
+        const active = rows.filter(request => request.instanceId === instance.id && ['queued', 'generating'].includes(request.state));
         if (!active.length) return structuredClone(instance);
         const current = active.find(request => request.state === 'generating') ?? active[0];
         const live = instance.metrics?.live ?? {};
         const phase = current.phase ?? (current.state === 'queued' ? 'queued' : 'reading');
         const enginePhase = live.state;
         const effectivePhase = ['reading', 'thinking', 'generating'].includes(enginePhase) ? enginePhase : phase;
-        return { ...structuredClone(instance), phase: effectivePhase, metrics: instance.metrics ? { ...instance.metrics, live: { ...live, state: effectivePhase, running: Math.max(Number(live.running) || 0, current.state === 'generating' ? 1 : 0), queued: Math.max(Number(live.queued) || 0, active.filter(request => request.state === 'queued').length) } } : null };
+        return { ...structuredClone(instance), phase: effectivePhase, metrics: instance.metrics ? { ...instance.metrics, live: { ...live, state: effectivePhase, running: Math.max(Number(live.running) || 0, active.filter(r => r.state === 'generating').length), queued: Math.max(Number(live.queued) || 0, active.filter(request => request.state === 'queued').length) } } : null };
       }), defaultId, jobs: [...jobs.values()].slice(-12), capabilities: { responses: true, updates: true, rollback: false, calibration: false, componentUpdates: false, dflash2: true }, stoppedForUpdate: null };
   }
   async function metricsAt(port, requestedContext, previousContext, knownEngine) {
@@ -352,7 +386,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       error.code = 'BASALT_STALE_INSTANCE'; throw error;
     }
     const old = [...instances.values()].find(i => i.port === port); if (old) return old;
-    const i = { id: `basalt-${randomUUID()}`, engine: isBasaltFamily(expected.engine ?? model.engine) ? (expected.engine ?? model.engine) : 'basalt', model: model.id, label: model.name, apiModelId: model.alias, aliases: [model.id, model.alias], arch: QWEN4_ARCH, port, key: '', gpus: String(model.gpu ?? '0').split(',').map(Number).filter(Number.isFinite), context: metrics.engine.max_context, requestedContext: model.max_context, parallel: model.max_running ?? 1, vision: actualVision ?? model.vision_default !== false, visionReady: true, status: 'ready', phase: metrics.live.state, loadedAt: new Date().toISOString(), error: null, metrics, external: true, mcpServers: {}, mcpTimeoutS: 60 };
+    const i = { id: `basalt-${randomUUID()}`, engine: isBasaltFamily(expected.engine ?? model.engine) ? (expected.engine ?? model.engine) : 'basalt', model: model.id, label: model.name, apiModelId: model.alias, aliases: [model.id, model.alias], arch: model.architecture === 'qwen4exp' ? QWEN4_ARCH : model.architecture, port, key: '', gpus: String(model.gpu ?? '0').split(',').map(Number).filter(Number.isFinite), context: metrics.engine.max_context, requestedContext: model.max_context, parallel: model.max_running ?? 1, vision: actualVision ?? model.vision_default !== false, visionReady: true, status: 'ready', phase: metrics.live.state, loadedAt: new Date().toISOString(), error: null, metrics, external: true, mcpServers: {}, mcpTimeoutS: 60 };
     instances.set(i.id, i); defaultId ??= i.id; emit(); return i;
   }
   const started = (async () => {
@@ -383,6 +417,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       await Promise.all([...instances.values()].filter(i => i.status === 'ready' || i.status === 'loading').map(async i => {
         try {
           i.metrics = i.engine && !isBasaltFamily(i.engine) ? await otherMetrics(i) : await metricsAt(i.port, i.requestedContext ?? i.context, i.context);
+          if (i.metrics?.engine) i.contextCapacity = contextCapacity(i.metrics, i.requestedContext ?? i.context);
           if (isBasaltFamily(i.engine)) {
             try {
               const response = await fetcher(`http://127.0.0.1:${i.port}/slots`, { signal: AbortSignal.timeout(1200) });
@@ -390,14 +425,22 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
                 const payload = await response.json();
                 const rows = Array.isArray(payload) ? payload : Array.isArray(payload.slots) ? payload.slots : payload && typeof payload === 'object' ? [payload] : [];
                 i.metrics.live.slot_details = rows.map(slot => ({ id: slot.id, session_id: slot.session_id ?? slot.conversation_id ?? null, state: slot.state ?? (slot.is_processing ? 'active' : 'idle'), is_processing: slot.is_processing === true, prompt_tokens: slot.prompt_tokens ?? null, prefill_done: slot.prefill_done ?? null, reused: slot.reused ?? null, generated: slot.generated ?? null, tok_s: slot.tok_s ?? null, ctx_used: slot.ctx_used ?? null, prompt_ms: slot.prompt_ms ?? null }));
-                const reading = rows.filter(slot => slot.state === 'prefill' && Number.isFinite(slot.prefill_done) && Number.isFinite(slot.prompt_tokens));
-                if (reading.length === 1) { i.metrics.live.prompt_read = reading[0].prefill_done; i.metrics.live.prompt_total = reading[0].prompt_tokens; }
+                const reading = rows.filter(slot => slot.state === 'prefill');
+                if (reading.length === 1 && Number.isFinite(reading[0].prefill_done) && reading[0].prompt_tokens > 0) {
+                  const slot = reading[0];
+                  i.metrics.live.prompt_read = slot.prefill_done;
+                  i.metrics.live.prompt_total = slot.prompt_tokens;
+                  if (!(i.metrics.live.prefill_tok_s_mean > 0) && slot.prompt_ms > 0 && Number.isFinite(slot.reused) && slot.prefill_done > slot.reused)
+                    i.metrics.live.prefill_tok_s_mean = (slot.prefill_done - slot.reused) * 1000 / slot.prompt_ms;
+                }
               }
             } catch {}
           }
-          if (i.status === 'loading' && i.metrics?.engine?.model === i.apiModelId) {
+          if (i.status === 'loading' && !planningLoads.has(i.id) && i.metrics?.engine?.model === i.apiModelId) {
             const health = await fetcher(`http://127.0.0.1:${i.port}/health`, { signal: AbortSignal.timeout(1200) });
-            if (health.ok && basaltModelReady(await health.json().catch(() => ({})), i.metrics)) {
+            if (health.ok && basaltModelReady(await health.json().catch(() => ({})), i.metrics)
+                && (!i.kvPlacement?.verifyPaging || (i.contextCapacity?.placement === 'gpu-first-host' && !i.contextCapacity.limited))
+                && (i.kvPlacement?.mode !== 'streaming' || Number(i.metrics.engine.kv_resident) === i.kvPlacement.resident)) {
               i.status = 'ready';
               i.phase = i.metrics.live?.state ?? 'idle';
               i.context = i.metrics.engine.max_context ?? i.context;
@@ -407,10 +450,10 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
               emit();
             }
           }
-          if (isBasaltFamily(i.engine) && i.metrics.live?.state === 'reading' && !(Number.isFinite(i.metrics.live.prompt_read) && Number.isFinite(i.metrics.live.prompt_total) && i.metrics.live.prompt_total > 0)) {
+          if (isBasaltFamily(i.engine) && i.metrics.live?.state === 'reading' && !(i.metrics.live.running > 1) && !(Number.isFinite(i.metrics.live.prompt_read) && Number.isFinite(i.metrics.live.prompt_total) && i.metrics.live.prompt_total > 0)) {
             const logPath = instanceLogs.get(i.id);
             if (logPath && existsSync(logPath)) {
-              const progress = basaltPromptProgress(readFileSync(logPath, 'utf8').slice(-64000), i.metrics.live.prompt_total ?? i.metrics.live.prompt_tokens);
+              const progress = basaltPromptProgress(readLogTail(logPath, 64000), i.metrics.live.prompt_total ?? i.metrics.live.prompt_tokens);
               if (progress) Object.assign(i.metrics.live, progress);
             }
           }
@@ -472,18 +515,22 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     // Selection/ownership errors must leave the current model running.
     const magnitudePrepared = selectedEngine === 'magnitude' ? await prepareMagnitude(model, args, signal) : undefined;
     if (magnitudePrepared) magnitudeOpen(signal);
-    let basaltExecutable, launchCompatibility;
+    let basaltExecutable, launchCompatibility, strictBasaltFlags = [];
     const compatibleBasaltArgs = (m, options, port) => buildBasaltArgs(m, options, port, { omitFlags: launchCompatibility?.omittedFlags });
     if (isBasaltFamily(selectedEngine)) {
       basaltExecutable = engineManager.executable(selectedEngine) || (selectedEngine === 'basalt' ? enginePath() : null);
       if (!basaltExecutable) throw new Error('此引擎尚未安装，请到设置 → 推理引擎安装。');
+      strictBasaltFlags = requestedBasaltFlags(model, args);
       const generatedArgs = buildBasaltArgs(model, args, 18500, { includeExtraArgs: false });
       const fullArgs = buildBasaltArgs(model, args, 18500);
       // Reject invalid manual options before releasing a healthy active model.
       // Tuning trials must not benchmark a silently substituted candidate.
-      const strictFlags = args.persist === false ? Object.keys(args.values ?? {}).map(key => ({ prefill: '--prefill', spec: '--spec', drafting: '--drafter', q4_mtp: '--drafter', ple_row_cache: '--ple-row-cache', adapt_every: '--adapt-every', resident_budget_gib: '--resident-budget-gib', checkpoint_pool_mib: '--checkpoint-pool-mib', vram_reserve_mib: '--vram-reserve-mib', ram_reserve_mib: '--ram-reserve-mib' })[key]).filter(Boolean) : [];
       launchCompatibility = await adaptBasaltLaunch({ executable: basaltExecutable, model, generatedArgs,
-        extraArgs: fullArgs.slice(generatedArgs.length), strictFlags, signal });
+        extraArgs: fullArgs.slice(generatedArgs.length), strictFlags: strictBasaltFlags, signal });
+      signal.throwIfAborted();
+    }
+    if (['llama.cpp', 'koboldcpp'].includes(selectedEngine)) {
+      args.serverCaps = await serverCapabilities(selectedEngine, engineManager.executable(selectedEngine), signal);
       signal.throwIfAborted();
     }
     const active = [...instances.values()];
@@ -503,7 +550,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       }
     }
     const id = `basalt-${randomUUID()}`;
-    const i = { id, engine: selectedEngine, model: model.id, label: model.name, apiModelId: model.alias, aliases: [model.id, model.alias], arch: QWEN4_ARCH, port, key: '', gpus: String(model.gpu).split(',').map(Number), context: args.context ?? model.max_context, requestedContext: args.context ?? model.max_context, parallel: args.parallel, vision: args.vision ? args.vision !== 'no' : model.vision_default, visionReady: true, loadProgress: { stage: 'starting', percent: null, text: '正在启动 Basalt 引擎…' }, status: 'loading', phase: 'loading', loadedAt: new Date().toISOString(), error: null, metrics: null, external: false, mcpServers: {}, mcpTimeoutS: 60 };
+    const i = { id, engine: selectedEngine, model: model.id, label: model.name, apiModelId: model.alias, aliases: [model.id, model.alias], arch: model.architecture === 'qwen4exp' ? QWEN4_ARCH : model.architecture, port, key: '', gpus: String(model.gpu).split(',').map(Number), context: args.context ?? model.max_context, requestedContext: args.context ?? model.max_context, parallel: args.parallel, vision: args.vision ? args.vision !== 'no' : model.vision_default, visionReady: true, loadProgress: { stage: 'starting', percent: null, text: '正在启动 Basalt 引擎…' }, status: 'loading', phase: 'loading', loadedAt: new Date().toISOString(), error: null, metrics: null, external: false, mcpServers: {}, mcpTimeoutS: 60 };
     const log = join(directory, `${id}.log`);
     const executable = basaltExecutable;
     if (!executable) throw new Error('此引擎尚未安装，请到设置 → 推理引擎安装。');
@@ -514,14 +561,16 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     planningLoads.set(id, planningAbort);
     let kvPlacement;
     try {
-      kvPlacement = await planBasaltKvPlacement({ model, options: args, executable, port, runCommand, buildArgs: compatibleBasaltArgs, signal: planningSignal });
+      const nativePaging = !args.pagingRetried && read(executable + '.kv.json', {})?.gpuFirstPaging === 1;
+      kvPlacement = await planBasaltKvPlacement({ model, options: { ...args, nativePaging }, executable, port, runCommand, buildArgs: compatibleBasaltArgs, signal: planningSignal });
       planningSignal.throwIfAborted();
       if (kvPlacement?.launchValues) args = { ...args, values: { ...args.values, ...kvPlacement.launchValues } };
       for (const note of kvPlacement?.notes ?? []) logs.push({ at: new Date().toISOString(), instanceId: id, line: note });
-      if (kvPlacement?.mode === 'streaming' || kvPlacement?.launchValues) {
+      if (kvPlacement?.mode === 'streaming' || kvPlacement?.launchValues || kvPlacement?.autoDrafter) {
         const generatedArgs = buildBasaltArgs(model, { ...args, kvPlacement }, port, { includeExtraArgs: false });
         const fullArgs = buildBasaltArgs(model, { ...args, kvPlacement }, port);
-        launchCompatibility = await adaptBasaltLaunch({ executable, model, generatedArgs, extraArgs: fullArgs.slice(generatedArgs.length), signal: planningSignal });
+        launchCompatibility = await adaptBasaltLaunch({ executable, model, generatedArgs, extraArgs: fullArgs.slice(generatedArgs.length),
+          strictFlags: [...strictBasaltFlags, ...(kvPlacement?.mode === 'streaming' ? ['--kv-resident', '--ram-reserve-mib', '--resident-budget-gib'] : [])], signal: planningSignal });
       }
     } catch (error) {
       instances.delete(id); emit();
@@ -536,7 +585,15 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       throw error;
     }
     finally { planningLoads.delete(id); }
-    if (kvPlacement) { args = { ...args, kvPlacement }; i.kvPlacement = kvPlacement; }
+    if (kvPlacement) {
+      args = { ...args, kvPlacement };
+      i.kvPlacement = kvPlacement;
+      if (kvPlacement.activeSlots) {
+        i.requestedParallel = args.parallel;
+        i.parallel = kvPlacement.activeSlots;
+        logs.push({ at: new Date().toISOString(), instanceId: id, line: kvPlacement.reason });
+      }
+    }
     i.launchCompatibility = { verified: launchCompatibility.verified, omittedFlags: launchCompatibility.omittedFlags, notes: launchCompatibility.notes };
     for (const line of launchCompatibility.notes) logs.push({ at: new Date().toISOString(), instanceId: id, line });
     let fd, child;
@@ -554,28 +611,58 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       const deadline = Date.now() + 30 * 60 * 1000;
       while (Date.now() < deadline) {
         signal.throwIfAborted(); if (spawnError) throw spawnError;
-        const logTail = existsSync(log) ? readFileSync(log, 'utf8').slice(-16000) : '';
+        const logTail = readLogTail(log, 16000);
         const failure = basaltStartupFailure(logTail);
         if (failure) throw new Error(`Basalt 模型加载失败：${failure}`);
-        const progress = basaltLoadProgress(logTail);
+        const progress = basaltLoadProgress(logTail) ?? engineLoadProgress(logTail);
         if (progress && JSON.stringify(progress) !== JSON.stringify(i.loadProgress)) { i.loadProgress = progress; emit(); }
         if (child.exitCode !== null) { const tail = readFileSync(log, 'utf8').slice(-3000); throw new Error(`Basalt 启动失败 (${child.exitCode})\n${tail}`); }
         try { const metrics = await metricsAt(port, i.requestedContext); const health = await fetcher(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) }); if (health.ok && metrics.engine.model === model.alias && basaltModelReady(await health.json().catch(() => ({})), metrics)) {
-          const actualVision = reportedBasaltVision(metrics) ?? reportedBasaltVision(existsSync(log) ? readFileSync(log, 'utf8').slice(-16000) : ''), requestedVision = i.vision;
+          if (kvPlacement?.mode === 'streaming' && Number(metrics.engine.kv_resident) !== kvPlacement.resident) {
+            throw Object.assign(new Error('引擎没有启用已规划的 GPU／内存 KV 分层，已停止本次加载，避免把显存 KV 容量误报为所选上下文。'), { code: 'BASALT_KV_PLACEMENT_MISMATCH' });
+          }
+          i.contextCapacity = contextCapacity(metrics, i.requestedContext);
+          if (kvPlacement?.verifyPaging && (i.contextCapacity.placement !== 'gpu-first-host' || i.contextCapacity.limited)) {
+            throw Object.assign(new Error('运行时按需分页容量不足，改用原生流式缓存。'), { code: 'BASALT_KV_PLACEMENT_MISMATCH' });
+          }
+          if (i.contextCapacity.limited) logs.push({ at: new Date().toISOString(), instanceId: id,
+            line: `所选上下文 ${i.requestedContext} 词元，当前引擎报告活跃 KV 可增长至约 ${i.contextCapacity.active} 词元；空闲对话缓存不等同于活跃 KV 内存后备。` });
+          const actualVision = reportedBasaltVision(metrics) ?? reportedBasaltVision(readLogTail(log, 16000)), requestedVision = i.vision;
           i.metrics = metrics; i.status = 'ready'; i.phase = metrics.live.state; i.context = metrics.engine.max_context; i.vision = actualVision ?? i.vision; i.visionReady = actualVision !== false; i.picturesNote = requestedVision && actualVision === false ? 'Basalt 实际以视觉关闭运行：当前引擎或视觉组件没有启用。' : undefined; i.loadProgress = undefined; defaultId ??= id;
           const stored = saved.models.find(m => m.id === model.id);
-          if (args.persist !== false) Object.assign(stored, model, { engine: selectedEngine, gpu: model.gpu, port, max_context: i.requestedContext, max_running: i.parallel });
+          if (args.persist !== false) Object.assign(stored, model, { engine: selectedEngine, gpu: model.gpu, port, max_context: i.requestedContext, max_running: i.requestedParallel ?? args.parallel });
           if (args.kv != null && args.persist !== false) stored.kv = args.kv;
+          if (args.prefillRecoveryApplied && args.persist !== false) stored.prefill = args.values?.prefill;
           if (args.vision != null && args.persist !== false) { stored.vision_default = i.vision; stored.visionChosen = true; stored.visionPrepared = i.vision || stored.visionPrepared !== false; }
           if (args.persist !== false) { saved.preferences.lastLoaded = model.id; persist(); }
           emit(); return i;
-        } } catch {}
+        } } catch (error) { if (error?.code === 'BASALT_KV_PLACEMENT_MISMATCH') throw error; }
         await new Promise(resolve => setTimeout(resolve, 750));
       }
       throw new Error('模型加载超过 30 分钟，请查看引擎日志。');
     } catch (e) {
       await stopTree(child); children.delete(id); instanceLogs.delete(id); instances.delete(id);
       logs.push({ at: new Date().toISOString(), instanceId: id, line: e.message }); emit();
+      if (kvPlacement?.verifyPaging && !args.pagingRetried && !signal.aborted &&
+          (e.code === 'BASALT_KV_PLACEMENT_MISMATCH' || isKvMemoryFailure(e))) {
+        return load({ ...args, kvPlacement: undefined, pagingRetried: true, gpuReleasePending: true }, signal);
+      }
+      if (kvPlacement?.longRecovery && !args.autotuneTrial && !signal.aborted &&
+          (isKvMemoryFailure(e) || e.code === 'BASALT_KV_PLACEMENT_MISMATCH' ||
+           /pinned|pin .*RAM|not enough memory|cannot allocate|--kv-resident|expert cache|available.*MiB/i.test(e.message))) {
+        logs.push({ at: new Date().toISOString(), line: '原生分层缓存分配失败，保留上下文、精度和草稿，改用弹性缓存重新加载。' });
+        return load({ ...args, kvPlacement: undefined, kvPlacementMode: 'elastic', gpuReleasePending: true }, signal);
+      }
+      // A concrete Strata prompt-buffer OOM happens after model weights load.
+      // Retry with a smaller chunk while preserving context, KV precision,
+      // concurrency, vision and speculative decoding. Bound retries at 128.
+      const recoveredPrefill = !signal.aborted && args.persist !== false && (args.prefillRecoveryCount ?? 0) < 2
+        ? smallerPrefillAfterGpuFailure(e, args.values?.prefill ?? model.prefill) : null;
+      if (recoveredPrefill !== null) {
+        logs.push({ at: new Date().toISOString(), line: `GPU 无法分配 ${args.values?.prefill ?? model.prefill ?? '自动'} 词元的预填充缓冲；保留上下文与缓存精度，将预填充批量降至 ${recoveredPrefill} 后重试。` });
+        return load({ ...args, prefillRecoveryApplied: true, prefillRecoveryCount: (args.prefillRecoveryCount ?? 0) + 1,
+          values: { ...args.values, prefill: recoveredPrefill } }, signal);
+      }
       // A fixed floor can exceed the space left on a busy/small card. Retry once
       // with the engine's stated capacity, keeping context and KV precision.
       // Benchmarks must measure exactly the requested parameters, so do not
@@ -599,7 +686,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     if (input.options !== undefined) {
       const options = validateModelOptions(next.engine, input.options);
       next.engineOptions = { ...model.engineOptions, [next.engine]: options };
-      if (JSON.stringify(options) !== JSON.stringify(model.engineOptions?.[next.engine] ?? {})) {
+      if (!isDeepStrictEqual(options, model.engineOptions?.[next.engine] ?? {})) {
         next.autotune = { ...model.autotune }; delete next.autotune[next.engine];
       }
     }
@@ -637,7 +724,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       try { const r = await fetcher(root + '/props', { signal: AbortSignal.timeout(2000) }); if (r.ok) { const props = await r.json(); const context = props.default_generation_settings?.n_ctx; if (Number.isInteger(context) && context > 0) instance.context = Math.min(instance.context, context); instance.contextVerified = true; } } catch {}
     }
     const metrics = requestMetrics(instance, requests());
-    if (instance.engine === 'llama.cpp') {
+    if (instance.engine === 'llama.cpp' && instance.metricsSupported !== false) {
       try {
         const r = await fetcher(root + '/metrics', { headers: instance.key ? { authorization: `Bearer ${instance.key}` } : {}, signal: AbortSignal.timeout(1000) });
         if (r.ok) { const native = prometheusTelemetry(await r.text()); for (const key of ['tok_s', 'prefill_tok_s_mean']) if (native[key] > 0) metrics.live[key] = native[key]; }
@@ -688,6 +775,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     const cards = hardwareProbe(), hardwareBackend = cards.some(card => /nvidia|cuda/i.test(`${card.vendor || ''} ${card.name || ''} ${card.backend || ''}`)) ? 'cuda' : cards.length ? 'vulkan' : 'cpu';
     args = { ...config, ...args, hardwareBackend, gpuLayers: args.gpuLayers ?? model.gpuLayers ?? config.gpuLayers ?? 'auto', parallel: Math.max(1, Math.min(6, Number(args.parallel ?? config.parallel ?? model.max_running) || 1)), context: args.context ?? model.max_context };
     const requestedLayers = args.gpuLayers;
+    const workspaceOverrides = ['batch', 'ubatch'].filter(key => args[key] != null);
     const adaptive = ['llama.cpp', 'ollama'].includes(engine) && requestedLayers === 'auto';
     let allocation;
     if (adaptive) {
@@ -705,12 +793,17 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     let port = Number(saved.preferences.modelPort || 18500);
     while (port < 65535 && !(await portFree(port))) port++;
     if (port >= 65535) throw new Error('没有空闲服务端口。');
-    const id = `local-${randomUUID()}`, vision = args.vision ? ['yes', 'on'].includes(args.vision) : model.vision_default === true;
+    const id = `local-${randomUUID()}`, vision = args.vision ? ['yes', 'on', 'cpu', 'gpu'].includes(args.vision) : model.vision_default === true;
     if (engine === 'powerinfer' && vision) throw new Error('PowerInfer 兼容接口目前只支持文本，请关闭图片识别。');
     if (engine === 'powerinfer') args.gpuLayers = 0;
     if (vision && engine === 'ollama') throw new Error('本地 GGUF 的独立 mmproj 暂不能通过 Ollama 导入，请关闭图片识别，或选择 llama.cpp / KoboldCpp。');
     if (vision && model.format === 'gguf' && !model.companions?.mmproj) throw new Error('已开启图片识别，请先选择与模型匹配的 mmproj 视觉投影器。');
     const i = { id, engine, model: model.id, label: model.name, apiModelId: engine === 'ollama' ? `basalt-${model.id}` : model.alias, aliases: [model.id, model.alias], arch: model.architecture === 'qwen4exp' && engine === 'strata' ? QWEN4_ARCH : model.architecture, port, key: '', gpus: args.gpuLayers === 'auto' ? hardwareProbe().map(card => card.index) : Number(args.gpuLayers) > 0 ? [0] : [], gpuLayers: args.gpuLayers, context: args.context ?? model.max_context, requestedContext: args.context ?? model.max_context, parallel: args.parallel ?? 1, vision, visionReady: vision, status: 'loading', phase: 'loading', loadedAt: new Date().toISOString(), error: null, metrics: null, external: engine === 'ollama' && config.mode === 'service', mcpServers: {}, mcpTimeoutS: 60 };
+    if (engine === 'llama.cpp' && args.serverCaps) i.metricsSupported = args.serverCaps.metrics;
+    if (engine === 'koboldcpp' && args.serverCaps && !args.serverCaps.contbatch && !args.serverCaps.parallelRequests) {
+      i.requestedParallel = i.parallel;
+      i.parallel = 1;
+    }
     if (allocation) i.gpuAllocation = { ...allocation, effectiveLayers: 'auto', retries: 0, message: '自动分配：按当前空闲显存加载，为桌面预留 '+allocation.reserveMiB+' MiB。' };
     if (i.external) { i.baseUrl = config.endpoint; i.port = Number(new URL(config.endpoint).port || 80); }
     let child, spawnError;
@@ -727,12 +820,12 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       if (i.external && i.gpuAllocation) i.gpuAllocation.message = '自动分配：由独立 Ollama 服务调度；显存预留和并发以服务端配置为准。';
     }
     instances.set(id, i); emit();
-    let retries = 0;
+    let retries = 0, strataMemoryRetries = 0;
     while (true) { try {
       if (!i.external) {
         const fd = openSync(log, 'a');
         try {
-          const launch = engine === 'strata' ? strataLauncher(model, { ...args, port, vision: vision ? 'yes' : 'no' }, join(directory, 'strata-models', model.id), executable) : optionalEngineLauncher(engine, model, { ...args, port, vision: vision ? 'yes' : 'no' }, join(directory, 'optional-models', model.id), executable) || (engine === 'radiance' ? radianceLauncher(model, { ...args, port }, executable, hardwareProbe()) : engine === 'powerinfer' ? powerInferLauncher(model,{...args,port},executable) : null);
+          const launch = engine === 'strata' ? launchStrata(model, { ...args, port, vision: vision ? 'yes' : 'no' }, join(directory, 'strata-models', model.id), executable) : optionalEngineLauncher(engine, model, { ...args, port, vision: vision ? 'yes' : 'no' }, join(directory, 'optional-models', model.id), executable) || (engine === 'radiance' ? radianceLauncher(model, { ...args, port }, executable, hardwareProbe()) : engine === 'powerinfer' ? powerInferLauncher(model,{...args,port},executable) : null);
           if (['strata', 'polystrata'].includes(engine) && launch) { i.strataLaunch = launch; i.strataLog = log; }
           child = spawnProcess(launch?.executable || executable, launch?.args || buildEngineArgs(engine, model, { ...args, gpuLayers: args.gpuLayers ?? model.gpuLayers }, port, { ...config, batch: args.batch ?? config.batch, ubatch: args.ubatch ?? config.ubatch }), { cwd: launch?.cwd || dirname(executable), windowsHide: true, stdio: ['ignore', fd, fd], env: { ...env, ...launch?.env } });
         }
@@ -768,6 +861,10 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
           if (args.persist !== false) {
             const stored = saved.models.find(m => m.id === model.id);
             Object.assign(stored, { engine, max_context: i.context, max_running: i.parallel, vision_default: vision, gpuLayers: requestedLayers });
+            if (strataMemoryRetries) {
+              const recovered = { vramReserve: args.vramReserve, ...(args.prefill === undefined ? {} : { prefill: args.prefill }) };
+              stored.engineOptions = { ...stored.engineOptions, strata: { ...stored.engineOptions?.strata, ...recovered } };
+            }
             saved.preferences.lastLoaded = model.id;
             persist();
           }
@@ -777,15 +874,47 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       throw new Error('引擎加载超时，请查看日志。');
     } catch (error) {
       await stopTree(child);children.delete(id);child = null;spawnError = null;
-      if (adaptive && !args.autotuneTrial && retries < 2 && !signal.aborted && isGpuMemoryFailure(error)) {
+      let strataMemoryOptions = args;
+      if (engine === 'strata' && i.strataLaunch?.mode === 'direct') {
+        const launchArgs = i.strataLaunch.args, at = launchArgs.indexOf('--config');
+        const prepared = at >= 0 ? read(launchArgs[at + 1]) : {};
+        // Prepared configs may carry a larger reserve than the UI options.
+        // Never replace it with a smaller guessed default on recovery.
+        strataMemoryOptions = { ...args };
+        for (const [key, flag] of [['vramReserve', '--vram-reserve-mib'], ['prefill', '--prefill']]) {
+          const index = prepared.args?.lastIndexOf(flag) ?? -1;
+          if (index >= 0 && Number.isFinite(Number(prepared.args[index + 1]))) strataMemoryOptions[key] = Number(prepared.args[index + 1]);
+        }
+      }
+      const strataRecovery = engine === 'strata' && args.persist !== false && !args.autotuneTrial && !signal.aborted
+        ? strataPromptMemoryRecovery(error, strataMemoryOptions, strataMemoryRetries) : null;
+      if (strataRecovery) {
+        // CLI launch may own a detached runtime; stop only this launch before
+        // retrying. Direct prepared launches are already stopped with the tree.
+        if (i.strataLaunch?.mode !== 'direct') {
+          try { await stopStrata(i); } catch (cleanup) {
+            instances.delete(id); instanceLogs.delete(id);
+            error.message += `；重试前清理 Strata 失败：${cleanup.message}`;
+            logs.push({ at: new Date().toISOString(), instanceId: id, line: error.message }); emit(); throw error;
+          }
+        }
+        args = { ...args, ...strataRecovery }; strataMemoryRetries++;
+        const text = `预填充缓冲显存不足，已将缓冲与显存预留调整为 ${args.vramReserve} MiB${strataRecovery.prefill ? `，预填充批量 ${strataRecovery.prefill}` : ''}；保留所选上下文、KV 精度、视觉、草稿和并发设置后重试。`;
+        i.memoryRecovery = { attempts: strataMemoryRetries, vramReserve: args.vramReserve, prefill: args.prefill ?? null };
+        i.loadProgress = { stage: 'retrying', percent: null, text };
+        logs.push({ at: new Date().toISOString(), instanceId: id, line: text });
+        if (existsSync(log)) writeFileSync(log, '');
+        emit(); continue;
+      }
+      if (adaptive && args.persist !== false && !args.autotuneTrial && retries < 2 && !signal.aborted && isGpuMemoryFailure(error)) {
         if (engine === 'ollama' && i.external) {
           try { await fetcher(i.baseUrl+'/api/generate', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:i.apiModelId,keep_alive:0,stream:false}),signal:AbortSignal.any([signal,AbortSignal.timeout(10000)])}); } catch {}
         }
         allocation = gpuAllocationPlan(model, args, await gpuMemoryProbe(cards));
-        const retry = gpuRetryOptions(args, allocation, retries + 1);
+        const retry = gpuRetryOptions(args, allocation, retries + 1, workspaceOverrides);
         if (retry) {
           args = retry;retries++;i.gpuLayers = args.gpuLayers;i.gpus = args.gpuLayers === 0 ? [] : cards.map(card => card.index);
-          i.gpuAllocation = { ...allocation, effectiveLayers: args.gpuLayers, retries, message: `显存不足，自动重试：${args.gpuLayers === 0 ? '使用 CPU' : '显卡加载 '+args.gpuLayers+' 层'}，上下文保持 ${i.context}。` };
+          i.gpuAllocation = { ...allocation, effectiveLayers: args.gpuLayers, retries, message: `显存不足，自动重试：${args.gpuLayers === 'auto' ? '缩小预填充工作缓冲，由引擎重新自动分配显卡层数' : args.gpuLayers === 0 ? '使用 CPU' : '显卡加载 '+args.gpuLayers+' 层'}，上下文保持 ${i.context}。` };
           logs.push({ at: new Date().toISOString(), instanceId: id, line: i.gpuAllocation.message });
           // Keep only the next attempt's errors in the per-process log so an
           // earlier allocation failure cannot cause unrelated retries later.
@@ -799,15 +928,19 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
   }
   async function measureLoaded(job, instance, abort, step = 1, profiles, rounds) {
     if (instance.requestedContext && instance.context !== instance.requestedContext) throw new Error('引擎实际上下文与所选上下文不一致，该组参数不能参与比较。');
+    const minimum = Math.min(Number(findModel(instance.model).autotune_min_context) || 0, instance.context);
+    const capacity = isBasaltFamily(instance.engine) ? basaltKvCapacity(instance.metrics) : null;
+    if (minimum > 0 && capacity !== null && capacity < minimum) throw new Error(`elastic KV: 此配置实际可用 ${capacity} 词元，低于本模型调优要求的 ${minimum} 词元，不能作为最佳参数。`);
     return measureEngine(instance, { fetcher, rounds: rounds ?? (step === 4 ? 3 : 2), profiles, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(45 * 60 * 1000)]),
       onProgress: text => { job.progress = { ...(job.progress ?? {}), step, stage: 'measuring', text }; job.summary = text; emit(); } });
   }
   const getTuningCandidates = (model, args) => tuningCandidates(model, args, engineManager, recommendEngine);
-  function saveAutotune(modelId, candidate, measurement) {
+  function saveAutotune(modelId, candidate, measurement, kvMinimumBits) {
     const stored = saved.models.find(m => m.id === modelId); if (!stored) throw new Error('找不到要保存调优结果的模型。');
     const engine = candidate.engine;
     const allowed = new Set(MODEL_OPTION_FIELDS.filter(f => f.engines.includes(engine)).map(f => f.id));
     const options = Object.fromEntries(Object.entries(candidate).filter(([key, value]) => allowed.has(key) && value !== undefined));
+    if (isBasaltFamily(engine) && kvMinimumBits !== undefined) stored.autotune_kv_min_bits = kvMinimumBits;
     stored.engine = engine;
     stored.max_context = contextTokens(candidate.context);
     stored.contextExplicit = true;
@@ -825,6 +958,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     if (modelFileLeases.size) throw new Error('模型文件正在转换，请等待转换完成或取消转换。');
     if ([...jobs.values()].some(j => j.state === 'running')) throw new Error('请等待当前操作完成。');
     const job = { id: randomUUID(), kind, model: args.model, state: 'running', startedAt: new Date().toISOString(), summary: '正在处理…', error: null, result: null };
+    if (kind === 'autotune') job.kvMinimumBits = args.kvMinimumBits;
     if (kind === 'autotune') job.tuningDepth = args.tuningDepth === 'extreme' ? 'extreme' : 'normal';
     const abort = new AbortController(); jobs.set(job.id, job); aborts.set(job.id, abort); emit();
     Promise.resolve().then(async () => {
@@ -857,9 +991,9 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
         const baselineCandidate = candidates[0];
         validateModelOptions(baselineCandidate.engine, Object.fromEntries(MODEL_OPTION_FIELDS
           .filter(field => field.engines.includes(baselineCandidate.engine) && Object.hasOwn(args, field.id)).map(field => [field.id, args[field.id]])));
-        const previousCandidate = getTuningCandidates(model, { engine: baselineCandidate.engine })[0];
+        const previousCandidate = getTuningCandidates(model, { engine: baselineCandidate.engine, kvMinimumBits: args.kvMinimumBits })[0];
         let requestedSettingsChanged = model.engine !== baselineCandidate.engine || candidateKey(previousCandidate) !== candidateKey(baselineCandidate) || baselineCandidate.label.includes('8 位下限');
-        let signature = tuningSignature(model, engineManager.executable(baselineCandidate.engine), engineManager.config(baselineCandidate.engine), baselineCandidate, candidates);
+        let signature = tuningSignature(model, engineManager.executable(baselineCandidate.engine), engineManager.config(baselineCandidate.engine), baselineCandidate, candidates, args.kvMinimumBits);
         const checkpointDirectory = join(directory, 'autotune-checkpoints');
         const checkpointPath = id => { if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('调优续测记录无效。'); return join(checkpointDirectory, `${id}.json`); };
         let resumed = false, restoredCheckpoint = null, confirmationComplete = false;
@@ -870,7 +1004,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
             Object.assign(baselineCandidate, rebuilt[0], { label: '当前设置（已恢复 KV 空间）' });
             candidates.splice(1, candidates.length - 1, ...rebuilt.slice(1));
             job.baselineRecovery = restoredCheckpoint.baselineRecovery; requestedSettingsChanged = true;
-            signature = tuningSignature(model, engineManager.executable(baselineCandidate.engine), engineManager.config(baselineCandidate.engine), baselineCandidate, candidates);
+            signature = tuningSignature(model, engineManager.executable(baselineCandidate.engine), engineManager.config(baselineCandidate.engine), baselineCandidate, candidates, args.kvMinimumBits);
           }
           results.push(...validateTuningCheckpoint(restoredCheckpoint, signature, baselineCandidate, candidates.length));
           resumed = true;
@@ -894,7 +1028,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
           if (isKvMemoryFailure(error) && isBasaltFamily(baselineCandidate.engine)) {
             if (baselineInstance) { await unload(baselineInstance.id, true); baselineInstance = null; }
             let recovered = false, lastError = error;
-            for (const candidate of recoveryCandidates(baselineCandidate)) {
+            for (const candidate of recoveryCandidates(baselineCandidate, model)) {
               job.progress = { step: 2, stage: 'baseline-recovery', text: '当前设置的 KV 显存不足，正在调整预填充工作空间并重新测量基准…', candidate: 1, candidates: candidates.length, results }; job.summary = job.progress.text; emit();
               try {
                 baselineInstance = await load(candidate, abort.signal);
@@ -905,7 +1039,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
                 results.push({ ...baselineCandidate, measurement, score: 0 });
                 job.baselineRecovery = { reason: error.message, values: { ...candidate.values } };
                 requestedSettingsChanged = true;
-                signature = tuningSignature(model, engineManager.executable(baselineCandidate.engine), engineManager.config(baselineCandidate.engine), baselineCandidate, candidates);
+                signature = tuningSignature(model, engineManager.executable(baselineCandidate.engine), engineManager.config(baselineCandidate.engine), baselineCandidate, candidates, args.kvMinimumBits);
                 recovered = true; break;
               } catch (retryError) {
                 abort.signal.throwIfAborted(); lastError = retryError;
@@ -1001,6 +1135,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
           const dailySamples = { baseline: [], selected: [] };
           // Symmetric ABBA order limits thermal and filesystem-cache bias.
           // A rejected first finalist does not prevent other finalists being tried.
+          try {
           for (const [name, candidate] of [['baseline', candidates[0]], ['selected', contender], ['selected', contender], ['baseline', candidates[0]]]) {
             job.progress = { step: 4, stage: 'daily-validation', text: `正在验证候选 ${dailyValidations.length + 1}/${shortlist.length} · 日常对话 ${validation.sequence.length + 1}/4：${candidate.label}`, candidate: candidates.length, candidates: candidates.length, current: `${candidate.label} · 日常对话验证`, results }; job.summary = job.progress.text; emit();
             let instance;
@@ -1012,11 +1147,20 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
               validation.sequence.push(name);
             } finally { if (instance) await unload(instance.id, true).catch(() => {}); }
           }
+          } catch (error) {
+            abort.signal.throwIfAborted();
+            const reason = '日常对话复测失败：' + error.message;
+            validation.decision = { accepted: false, reason };
+            dailyValidations.push(validation);
+            const failed = results.find(item => item.label === contender.label);
+            if (failed) failed.decision = validation.decision;
+            continue;
+          }
           const decision = comparisonDecision(validation.selected, validation.baseline, policy.minimumGain);
           validation.passed = decision.accepted;
           validation.decision = decision;
           dailyValidations.push(validation);
-          dailyValidation = validation;
+          if (!dailyValidation || (decision.gain ?? -Infinity) > (dailyValidation.decision.gain ?? -Infinity)) dailyValidation = validation;
           const stored = results.find(item => item.label === contender.label);
           if (stored) { stored.decision = { ...decision, reason: `日常对话验证：${decision.reason}` }; stored.actualConversation = validation.selected; stored.relativeScore = balancedScore(validation.selected, validation.baseline); }
           if (validation.passed && (!chosenValidation || decision.gain > chosenValidation.decision.gain)) {
@@ -1027,11 +1171,12 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
           // daily-dialogue validation. Choose only after every finalist has
           // completed the identical validation path.
         }
+        if (!dailyValidation && dailyValidations.length) throw new Error('所有候选复测失败，可从复测阶段重试。' + dailyValidations[0].decision.reason);
         if (chosenValidation) dailyValidation = chosenValidation;
         const reason = chosen
           ? `已启用“${chosen.label}”。${dailyValidation.decision.reason}；实际对话验证通过，参数已保存。`
           : dailyValidation
-            ? `已验证 ${dailyValidations.length} 个较快候选，均未通过实际对话验证。最近候选：${dailyValidation.decision.reason}。保留基准设置。`
+            ? `已验证 ${dailyValidations.length} 个较快候选，均未通过实际对话验证。最佳候选：${dailyValidation.decision.reason}。保留基准设置。`
             : `最终复测没有确认可验证的提速候选。最佳候选：${results.find(item => item.label === confirmed.filter(item => item.label !== candidates[0].label).sort((a, b) => b.confirmedScore - a.confirmedScore)[0]?.label)?.decision?.reason || '候选复测失败或速度未超过基准'}。保留基准设置。`;
         if (chosen) {
           job.progress = { step: 4, stage: 'confirmed', text: `日常对话复测通过，综合评分 ${dailyValidation.decision.score.toFixed(1)}，预填充与生成综合提速 ${(dailyValidation.decision.gain * 100).toFixed(1)}%，最佳参数：${chosen.label}`, candidate: candidates.length, candidates: candidates.length, current: chosen.label, results };
@@ -1047,7 +1192,11 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
         const selected = chosen ?? candidates[0];
         const loaded = await load({ ...selected, persist: false }, abort.signal);
         abort.signal.throwIfAborted();
-        if (chosen || requestedSettingsChanged) saveAutotune(model.id, selected, dailyValidation?.selected && chosen ? dailyValidation.selected : baselineMeasurement);
+        if (chosen || requestedSettingsChanged) saveAutotune(model.id, selected, dailyValidation?.selected && chosen ? dailyValidation.selected : baselineMeasurement, args.kvMinimumBits);
+        else if (isBasaltFamily(selected.engine) && args.kvMinimumBits !== undefined && model.autotune_kv_min_bits !== args.kvMinimumBits) {
+          saved.models.find(item => item.id === model.id).autotune_kv_min_bits = args.kvMinimumBits;
+          persist(); emit();
+        }
         job.result = { engine: selected.engine, model: model.name, improved: !!chosen, reason, baselineRecovery: job.baselineRecovery ?? null, tuningDepth: job.tuningDepth, baselineAdjusted: baselineCandidate.values?.kv === 'int8' && model.kv === 'nvfp4' || baselineCandidate.label.includes('8 位下限'), baseline: dailyValidation?.baseline ?? baselineMeasurement, chosen: chosen ? dailyValidation.selected : dailyValidation?.baseline ?? baselineMeasurement, dailyValidation, dailyValidations, candidates: results.map(item => ({ label: item.label, score: item.score, relativeScore: item.relativeScore, actualConversation: item.actualConversation, error: item.error, decision: item.decision, confirmationError: item.confirmationError, confirmation: item.confirmation, measurement: item.measurement, context: item.context, gpuLayers: item.gpuLayers, values: item.values, batch: item.batch, prefill: item.prefill })), saved: chosen ?? (requestedSettingsChanged ? selected : null), resumedFrom: args.resumeFrom ?? null, instanceId: loaded.id, testedAt: new Date().toISOString() };
         job.summary = chosen ? '调优完成，已应用稳定提速参数。' : '调优完成，候选设置未能稳定超过当前参数，已保留原设置。';
       }
@@ -1058,20 +1207,23 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
           if (value.total) job.result = { install: { download: { percent: value.downloaded / value.total * 100, done_gb: value.downloaded / 1e9, total_gb: value.total / 1e9 } } };
           emit();
         };
-        let previousExecutable = ''; try { previousExecutable = enginePath(); } catch {}
-        const result = await engineInstaller({ enginesDirectory: join(dirname(legacyFile), 'engines'), previousExecutable, installedVersion: state().installed.engine.version, fetcher, signal: abort.signal, onProgress: progress });
+        const result = engineInstaller
+          ? await engineInstaller({ enginesDirectory: join(dirname(legacyFile), 'engines'), previousExecutable: engineManager.executable('basalt'),
+            installedVersion: state().installed.engine.version, fetcher, signal: abort.signal, onProgress: progress })
+          : await engineManager.updateBasalt({ signal: abort.signal, onProgress: progress });
         abort.signal.throwIfAborted();
-        if (!result.current) { saved.engine = result.executable; saved.engineVersion = result.version; persist(); }
+        if (engineInstaller && !result.current) { saved.engine = result.executable; saved.engineVersion = result.version; persist(); }
         job.result = result;
-        job.summary = result.current ? 'Basalt 引擎已是最新版本。' : 'Basalt 引擎已安装，下次加载模型时使用新版本。当前模型继续运行。';
+        job.summary = result.message || (result.current ? 'Basalt 引擎已是最新版本。' : 'Basalt 引擎已安装，下次加载模型时使用新版本。当前模型继续运行。');
       }
       else if (kind === 'update-strata') {
         if (!appUpdater || appUpdater.unavailable) throw new Error('请在 Basalt 桌面客户端中执行更新。');
         const checked = await appUpdater.check();
-        if (!checked.available) { job.summary = 'Basalt 客户端已是最新版本。'; }
+        const comparison = compareVersions(checked.version, state().version);
+        if (!checked.available || comparison !== 1) { job.summary = checked.available && comparison === null ? '无法确认客户端有新版，未下载。' : 'aibox 客户端已是最新版本。'; }
         else {
           job.appUpdateFrom = state().version; job.appUpdateTo = checked.version;
-          job.summary = '正在后台下载并验证 Basalt 客户端…'; emit();
+          job.summary = '正在后台下载并验证 aibox 客户端…'; emit();
           await appUpdater.download({ signal: abort.signal, onProgress: status => {
             job.result = { install: { download: { percent: status.total > 0 ? status.downloaded / status.total * 100 : 0, done_gb: (status.downloaded ?? 0) / 1e9, total_gb: (status.total ?? 0) / 1e9 } } }; emit();
           } });
@@ -1080,7 +1232,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
             await new Promise(resolve => setTimeout(resolve, 1000));
           }
           await beforeUpdate(); abort.signal.throwIfAborted();
-          const models = [...instances.values()].filter(i => !i.external).map(i => ({ model: i.model, context: i.context, parallel: i.parallel, gpus: i.gpus, vision: i.vision ? 'yes' : 'no' }));
+          const models = [...instances.values()].filter(i => !i.external).map(i => ({ model: i.model, context: i.context, parallel: i.requestedParallel ?? i.parallel, gpus: i.gpus, vision: i.vision ? 'yes' : 'no' }));
           writeFileSync(resumeFile, JSON.stringify({ at: new Date().toISOString(), models }));
           job.summary = '正在静默安装 Basalt，安装后将重新打开…'; emit();
           await appUpdater.apply({ signal: abort.signal });
@@ -1129,12 +1281,46 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     }
     children.delete(id); instanceLogs.delete(id); instances.delete(id); if (defaultId === id) defaultId = readyInstances()[0]?.id ?? null; emit(); return state();
   }
-  function effectiveBasaltModel(model) { const m = { ...model }; for (const [key, value] of Object.entries(m.autotune?.basalt?.values ?? {})) if (key !== 'max_context' && (key in defaults || key in fieldMap)) m[fieldMap[key] ?? key] = value; return m; }
+  function effectiveBasaltModel(model) { const m = { ...model }; for (const [key, value] of Object.entries(m.autotune?.[isBasaltFamily(m.engine) ? m.engine : 'basalt']?.values ?? {})) if (key !== 'max_context' && (key in defaults || key in fieldMap)) m[fieldMap[key] ?? key] = value; return m; }
   function settings(id) { const m = effectiveBasaltModel(findModel(id)); return { model: id, values: Object.fromEntries(fields.map(f => [f.id, m[fieldMap[f.id] ?? f.id] ?? null])), mcp: {}, restartNeeded: true, speedSwitches: [], modelFile: { engine: m.engine || recommendEngine(m.format || (/\.gguf$/i.test(m.path) ? 'gguf' : /\.strata$/i.test(m.path) ? 'strata' : 'basalt'), engineManager.state().defaultEngine), format: m.format ?? (/\.gguf$/i.test(m.path) ? 'gguf' : 'basalt'), architecture: m.architecture ?? null, path: m.path, context: m.sourceContext ?? null, canLoad: true } }; }
-  function updatedModel(model, { values = {}, base = {} }) { const next = { ...model }; for (const f of fields) { if (!(f.id in values) || JSON.stringify(values[f.id]) === JSON.stringify(base[f.id])) continue; const v = values[f.id]; if (v === null) continue; if (f.id === 'prefill') { if (v !== 'auto' && !(/^[0-9]+$/.test(String(v)) && Number.isInteger(Number(v)) && Number(v) >= 128 && Number(v) <= 1048576)) throw new Error('提示词预填充批量应为 auto 或 128 到 1048576 的整数。'); next.prefill = v === 'auto' ? 'auto' : Number(v); continue; } if (f.type === 'number' && (!Number.isFinite(v) || v < f.min || v > f.max)) throw new Error(`${f.label} 超出允许范围。`); if (f.choices && !f.choices.includes(v)) throw new Error(`${f.label} 的选项无效。`); next[fieldMap[f.id] ?? f.id] = v; } return next; }
-  function save(id, args) { const model = saved.models.find(m => m.id === id); findModel(id); Object.assign(model, updatedModel(effectiveBasaltModel(model), args));
-    if (fields.some(field => args.values?.[field.id] != null && JSON.stringify(args.values[field.id]) !== JSON.stringify(args.base?.[field.id]))) {
-      model.autotune = { ...model.autotune }; delete model.autotune.basalt;
+  function updatedModel(model, { values = {}, base = {} }) {
+    const next = { ...model };
+    const cleared = new Set();
+    const integers = new Set(['pool_workers', 'mtp_window', 'ple_inflight', 'adapt_swaps', 'kv_resident', 'ram_reserve_mib', 'checkpoint_pool_mib']);
+    for (const f of fields) {
+      if (!(f.id in values) || JSON.stringify(values[f.id]) === JSON.stringify(base[f.id])) continue;
+      const v = values[f.id];
+      if (v === null) {
+        if (base[f.id] != null || model.launchOverrides?.includes(f.id)) {
+          delete next[fieldMap[f.id] ?? f.id]; cleared.add(f.id);
+        }
+        continue;
+      }
+      if (f.id === 'prefill') {
+        if (v !== 'auto' && !(/^[0-9]+$/.test(String(v)) && Number.isInteger(Number(v)) && Number(v) >= 128 && Number(v) <= 1048576)) throw new Error('提示词预填充批量应为 auto 或 128 到 1048576 的整数。');
+        next.prefill = v === 'auto' ? 'auto' : Number(v); continue;
+      }
+      if (f.type === 'number' && (!Number.isFinite(v) || v < f.min || v > f.max || integers.has(f.id) && !Number.isInteger(v))) throw new Error(`${f.label} 超出允许范围。`);
+      if (f.id === 'kv_resident' && model.architecture === 'qwen4exp' && v > 0 && v < Math.min(20480, next.max_context)) throw new Error('此架构的流式 KV 驻留至少需要 20480 词元，或设为 0 使用弹性显存缓存。');
+      if (f.choices && !f.choices.includes(v)) throw new Error(`${f.label} 的选项无效。`);
+      next[fieldMap[f.id] ?? f.id] = v;
+      if (['drafting', 'q4_mtp'].includes(f.id) && v !== 'off') {
+        next.drafting_default = true;
+        if (values.spec == null && Number(next.spec) < 2) next.spec = defaults.spec;
+      }
+    }
+    const changed = fields.filter(f => f.id in values && values[f.id] != null
+      && JSON.stringify(values[f.id]) !== JSON.stringify(base[f.id])).map(f => f.id);
+    next.launchOverrides = [...new Set([...(model.launchOverrides ?? []).filter(key => !cleared.has(key)), ...changed])];
+    return next;
+  }
+  function save(id, args) { const model = saved.models.find(m => m.id === id); findModel(id);
+    const reset = fields.filter(field => args.values?.[field.id] === null && (args.base?.[field.id] != null || model.launchOverrides?.includes(field.id)));
+    const next = updatedModel(effectiveBasaltModel(model), args);
+    for (const field of reset) delete model[fieldMap[field.id] ?? field.id];
+    Object.assign(model, next);
+    if (reset.length || fields.some(field => args.values?.[field.id] != null && JSON.stringify(args.values[field.id]) !== JSON.stringify(args.base?.[field.id]))) {
+      model.autotune = { ...model.autotune }; delete model.autotune[isBasaltFamily(model.engine) ? model.engine : 'basalt'];
     }
     persist(); emit(); return settings(id); }
   const pref = (name, value) => { saved.preferences[name] = value; persist(); return value; };
@@ -1156,7 +1342,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       saved.models = saved.models.filter(model => !ids.includes(model.id)); persist(); emit();
     },
     modelOptions: engine => MODEL_OPTION_FIELDS.filter(f => f.engines.includes(engine)), rescanModel: id => { const model = findModel(id); const updated = importModel(model.path, model.name); return updated; },
-    checkUpdates: async () => { const [result, all] = await Promise.all([checkBasaltUpdates({ appVersion: state().version, engineVersion: state().installed.engine.version, appUpdater, fetcher }), engineManager.checkAll()]); return {...result, engines: all.engines}; },
+    checkUpdates: async () => { const [result, all] = await Promise.all([checkBasaltUpdates({ appVersion: state().version, engineVersion: state().installed.engine.version, engineInstalled: !!engineManager.executable('basalt'), appUpdater, fetcher }), engineManager.checkAll()]); return {...result, engines: all.engines}; },
     state, refresh: async () => { await started; return state(); }, poll, hasPollTimer: () => true, hasMcpClient: () => false, readyInstances, resolveInstance, defaultInstanceId: () => defaultId, hasLive: () => readyInstances().length > 0, hasActiveWork: () => [...instances.values()].some(i => i.status === 'loading' || ['reading', 'generating', 'thinking'].includes(i.phase)),
     clientSettings: () => ({ setupComplete: saved.preferences.setupComplete === true, modelDirectory: currentModelsDirectory(), defaultEngine: engineManager.state().defaultEngine }), saveClientSettings: input => { Object.assign(saved.preferences, input); persist(); emit(); return { setupComplete: saved.preferences.setupComplete === true, modelDirectory: currentModelsDirectory(), defaultEngine: engineManager.state().defaultEngine }; },
     engineManager, modelStatus, models: () => saved.models.map(m => ({ ...m, ...modelStatus(m), engineCompatibility: Object.fromEntries(ENGINE_DEFINITIONS.map(e => [e.id, modelEngineCompatibility(m, e.id, ENGINE_DEFINITIONS)])), engine: m.engine || recommendEngine(m.format || (/\.gguf$/i.test(m.path) ? 'gguf' : /\.strata$/i.test(m.path) ? 'strata' : 'basalt'), engineManager.state().defaultEngine) })), saveModelEngine, operation, unload, activityChanged: emit, setDefault: id => { defaultId = resolveInstance(id).id; emit(); return state(); }, cancel: async id => { aborts.get(id)?.abort(); return state(); },

@@ -1,4 +1,4 @@
-//! Basalt Desktop — Tauri shell.
+//! aibox Desktop — Tauri shell.
 //!
 //! The shell is a *carrier*, not an owner. It does exactly three things:
 //!
@@ -70,7 +70,7 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus();
         return Ok(());
     }
-    let title = if name.trim().is_empty() { "Basalt helper" } else { name.trim() };
+    let title = if name.trim().is_empty() { "aibox helper" } else { name.trim() };
     let mut url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().map_err(|_| "The helper window address is invalid.")?;
     url.query_pairs_mut()
         .append_pair("helperWindow", "1")
@@ -483,7 +483,7 @@ fn wait_for_health(
     while Instant::now() < deadline {
         // A host that already died will never answer: say so now instead of after the timeout.
         if let Some(why) = exited() {
-            return Err(format!("the Basalt App Host stopped before it became healthy: {why}"));
+            return Err(format!("the aibox App Host stopped before it became healthy: {why}"));
         }
         if !port_is_bound(port) {
             last = "the host has not bound the port yet".into();
@@ -501,7 +501,7 @@ fn wait_for_health(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(format!("the Basalt App Host did not become healthy at {url}: {last}"))
+    Err(format!("the aibox App Host did not become healthy at {url}: {last}"))
 }
 
 /// A minimal blocking HTTP POST with no body (the shell's one clean-stop request). Returns the status line.
@@ -1109,7 +1109,7 @@ fn run_embedded() {
             let shell_token = handle.state::<ShutdownToken>().0.lock().map(|t| t.clone().unwrap_or_default()).unwrap_or_default();
             if let Err(e) = open_window(app, port, &shell_token) {
                 kill_host(&handle);
-                desktoplog::startup_failed(&format!("the Basalt window could not be opened: {e}"))
+                desktoplog::startup_failed(&format!("the aibox window could not be opened: {e}"))
             }
             Ok(())
         })
@@ -1136,7 +1136,7 @@ fn run_embedded() {
             }
         })
         .build(tauri::generate_context!())
-        .unwrap_or_else(|e| desktoplog::startup_failed(&format!("the Basalt application could not be built: {e}")))
+        .unwrap_or_else(|e| desktoplog::startup_failed(&format!("the aibox application could not be built: {e}")))
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
                 stop_host(app);
@@ -1155,7 +1155,7 @@ fn devtools_wanted(value: Option<&str>) -> bool {
 fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
     let url = origin.parse().expect("a valid loopback URL");
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Basalt").transparent(false).decorations(true).inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("aibox").transparent(false).decorations(true).inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()));
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
     // the dropped file to the shell and the page never sees it; with it off the page gets ordinary drag and drop events (app/host DropZone), as
@@ -1511,7 +1511,7 @@ fn run_window_process() -> ! {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building the Basalt application")
+        .expect("error while building the aibox application")
         .run(|_app, _event| {});
     std::process::exit(0)
 }

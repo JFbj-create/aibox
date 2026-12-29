@@ -180,6 +180,24 @@ test('saved results remain accessible after engine stop and support video byte r
   assert.equal(response.status,206);assert.equal(response.headers.get('content-range'),'bytes 2-5/10');assert.equal(response.headers.get('content-type'),'video/mp4');assert.equal(await response.text(),'2345');
 });
 
+test('ComfyUI compares versions before any mirror probe, extractor or archive request',async t=>{
+  const base=fixture(t), root=join(base,'versions','selected');
+  for (const [dir,name] of [['ComfyUI','main.py'],['python_embeded','python.exe']]) {
+    mkdirSync(join(root,dir),{recursive:true});writeFileSync(join(root,dir,name),'fixture');
+  }
+  const calls=[];
+  for (const version of ['v0.49.0','v0.50.0',null]) {
+    writeFileSync(join(base,'current.json'),JSON.stringify({root,version}));
+    const result=await installComfy({base,update:true,download:async()=>assert.fail('download'),fetcher:async url=>{
+      calls.push(url);
+      return Response.json([{tag_name:'v0.49.0',assets:[]}]);
+    }});
+    assert.equal(result.skipped,true);
+  }
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(url=>url.startsWith('https://api.github.com/')));
+});
+
 test('failed install and invalid variant leave the existing version pointer unchanged',async t=>{
   const d=fixture(t),base=join(d,'engine'),oldRoot=join(base,'versions','old');mkdirSync(join(oldRoot,'ComfyUI'),{recursive:true});mkdirSync(join(oldRoot,'python_embeded'),{recursive:true});writeFileSync(join(oldRoot,'ComfyUI','main.py'),'# fixture');writeFileSync(join(oldRoot,'python_embeded','python.exe'),'fixture');
   writeFileSync(join(base,'current.json'),JSON.stringify({root:oldRoot,version:'v0.1.0'}));

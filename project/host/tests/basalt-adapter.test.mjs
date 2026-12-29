@@ -49,6 +49,19 @@ async function rig(t,{alias='test-model',invalid=false,fetcher}={}){
  t.after(async()=>{await controller.close();for(const [name,value] of Object.entries({BASALT_CONFIG:old.config,BASALT_ATTACH_PORT:old.port})){if(value===undefined)delete process.env[name];else process.env[name]=value;}assert.ok(dir.startsWith(join(tmpdir(),'basalt-adapter-')));rmSync(dir,{recursive:true,force:true});});
  return {controller,dir};
 }
+
+test('manual performance overrides can be reset and enabling drafting leaves a zero-spec legacy state',async t=>{
+ const {controller}=await rig(t);await controller.refresh();
+ controller.save(model.id,{values:{prefill:8192},base:{prefill:'auto'}});
+ assert.ok(controller.models().find(m=>m.id===model.id).launchOverrides.includes('prefill'));
+ controller.save(model.id,{values:{prefill:null},base:{prefill:8192}});
+ const reset=controller.models().find(m=>m.id===model.id);
+ assert.ok(!reset.launchOverrides.includes('prefill'));assert.equal(reset.prefill,undefined);
+ controller.save(model.id,{values:{drafting:'off',spec:0}});
+ controller.save(model.id,{values:{drafting:'auto'},base:{drafting:'off'}});
+ const enabled=controller.models().find(m=>m.id===model.id);
+ assert.equal(enabled.drafting_default,true);assert.equal(enabled.spec,8);
+});
 test('an existing model is adopted with its real context and keys stay out of public state',async t=>{
  const {controller}=await rig(t);const s=await controller.refresh();assert.equal(s.instances.length,1);assert.equal(s.instances[0].context,32768);assert.equal(s.instances[0].external,true);assert.equal('key' in s.instances[0],false);assert.equal(controller.resolveInstance('test-model').model,model.id);
 });
@@ -100,6 +113,25 @@ test('RAM reserve rejects invalid input before changing saved preferences',async
 test('load options in values become real Basalt command arguments',()=>{
  const args=buildBasaltArgs(model,{values:{spec:3,resident_budget_gib:4,effort:'low',vram_reserve_mib:768}},49360);
  for(const [flag,value] of [['--spec','3'],['--resident-budget-gib','4'],['--reasoning-effort','low'],['--vram-reserve-mib','768']])assert.equal(args[args.indexOf(flag)+1],value);
+});
+test('measured CPU and KV placement settings survive save and reload without changing 256K context',async t=>{
+ const {controller,dir}=await rig(t);await controller.refresh();
+ const values={prefill_cpu_share:0,pool_workers:5,pool_affinity:'p-cores',mtp_window:2048,ple_inflight:512,adapt_swaps:48,kv_resident:20480,ram_reserve_mib:2048,checkpoint_pool_mib:512,max_context:262144};
+ controller.save(model.id,{values});
+ const stored=JSON.parse(readFileSync(join(dir,'data','basalt-models.json'),'utf8')).models[0];
+ for(const [key,value] of Object.entries(values))assert.equal(controller.settings(model.id).values[key],value,key);
+ const args=buildBasaltArgs(stored,{},18501);
+ for(const [key,value] of Object.entries(values))assert.equal(args[args.indexOf('--'+key.replaceAll('_','-'))+1],String(value),key);
+ assert.ok(!args.includes('--kv-pool'),'streaming must not reserve a second elastic KV pool');
+ for(const values of [{pool_workers:1.5},{prefill_cpu_share:1.1},{mtp_window:-1},{pool_affinity:'invalid'}]){
+  assert.throws(()=>controller.save(model.id,{values}),/范围|无效/);
+  assert.equal(controller.settings(model.id).values.max_context,262144);
+ }
+});
+test('a tuning values bag really overrides saved CPU defaults, including zero',()=>{
+ const args=buildBasaltArgs({...model,prefill_cpu_share:.6,pool_workers:9},{values:{prefill_cpu_share:0,pool_workers:5}},18501);
+ assert.equal(args[args.indexOf('--prefill-cpu-share')+1],'0');
+ assert.equal(args[args.indexOf('--pool-workers')+1],'5');
 });
 test('known containers without a complete drafter override stale saved and tuned speculation',()=>{
  const args=buildBasaltArgs({...model,architecture:'qwen4exp',draftModes:[],spec:8,autotune:{basalt:{values:{spec:16,drafting:'mtp'}}}},{values:{spec:4}},49360);

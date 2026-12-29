@@ -14,6 +14,7 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { admitLocal, promptPrice } from '../context-pressure.mjs';
 
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
 export const BUDGETS = Object.freeze([2048, 8192, 32768]);
@@ -235,14 +236,16 @@ export function requestFacts(body) {
  * passed on), at most once per reply.
  */
 export class MarkerTap {
-  constructor({ found, sse = true, limit = 8 << 20 }) {
+  constructor({ found, progress, sse = true, limit = 8 << 20 }) {
+    this.progress = progress;
     this.found = found; this.sse = sse; this.limit = limit;
     this.decoder = new TextDecoder('utf-8'); this.line = ''; this.body = ''; this.done = false; this.overflow = false;
   }
   #take(text) {
-    if (this.done || !MARKER_HINT.test(text)) return;
+    if (this.done || (!MARKER_HINT.test(text) && !(this.progress && text.includes('"prompt_progress"')))) return;
     let obj = null;
     try { obj = JSON.parse(text); } catch { return; }
+    if (obj?.prompt_progress && this.progress) this.progress(obj.prompt_progress);
     const m = markersOf(obj);
     if (m) { this.done = true; this.found(m); }
   }
@@ -274,7 +277,7 @@ export class MarkerTap {
  * `onMarker({key, at, users, declared, rejected, unread})` hears of a reply whose tool call could not run (the agent bridge turns it into a tool
  * error for the model, TOOLCALL-B). The reply's bytes are passed on unchanged either way.
  */
-export function createLlmProxy({ targetOf, samplingNow, sessionOf = id => id, onMarker = null }) {
+export function createLlmProxy({ targetOf, samplingNow, instanceOf = () => null, sessionOf = id => id, onMarker = null, onProgress = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
@@ -283,15 +286,32 @@ export function createLlmProxy({ targetOf, samplingNow, sessionOf = id => id, on
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
-    req.on('end', () => {
+    req.on('end', async () => {
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
+      const instance = nativeAgent ? instanceOf(base) : null;
+      let cost = 0, watch = false;
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
       if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
+        try {
+          const input = JSON.parse(body.toString('utf8'));
+          const shaped = shapeBody(input, { sampling, budget, nativeAgent, hy4: instance?.arch === 'hy4flash' });
+          if (instance) {
+            if (input.stream && instance.engine === 'basalt' && instance.contextCapacity?.placement === 'gpu-first-host') {
+              shaped.return_progress ??= true;
+              watch = shaped.return_progress === true;
+            }
+            cost = promptPrice(shaped.messages) + (shaped.tools?.length ? Math.ceil(JSON.stringify(shaped.tools).length / 3) : 0);
+            if (!['strata', 'polystrata'].includes(instance.engine)) {
+              if (input.strata_min_completion_tokens === undefined) delete shaped.strata_min_completion_tokens;
+              if (input.strata_prefix === undefined) delete shaped.strata_prefix;
+            }
+          }
+          if (Object.keys(shaped).some(k => input[k] !== shaped[k])) body = Buffer.from(JSON.stringify(shaped));
+        } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
@@ -303,15 +323,33 @@ export function createLlmProxy({ targetOf, samplingNow, sessionOf = id => id, on
       }
       headers['content-length'] = String(body.length);
       const lib = target.protocol === 'https:' ? https : http;
+      const report = progress => {
+        if (onProgress && instance && headers['x-session-id']) {
+          try { onProgress(headers['x-session-id'], instance.id, progress); } catch { /* advisory only */ }
+        }
+      };
+      if (instance && cost) {
+        const stop = new AbortController();
+        res.once('close', () => stop.abort());
+        if (res.destroyed) return;
+        let release;
+        let queued = false;
+        try { release = await admitLocal(instance, cost, stop.signal, () => { queued = true; report({ queued }); }); }
+        catch { res.destroy(); return; }
+        if (stop.signal.aborted) { release(); return; }
+        if (queued) report({ admitted: true });
+        res.once('finish', release);
+        res.once('close', release);
+      }
       const upstream = lib.request(target, { method: req.method, headers }, reply => {
         const out = { ...reply.headers }; delete out['transfer-encoding']; delete out.connection;
         res.writeHead(reply.statusCode ?? 502, out);
         // Read the reply for the two markers as it passes (this listener runs before pipe's own, so a marker is known before the assistant
         // has the reply's end). An encoded body (gzip) is not read.
         const type = String(reply.headers['content-type'] ?? '');
-        if (onMarker && req.method === 'POST' && !reply.headers['content-encoding'] && (reply.statusCode ?? 0) < 300 && /event-stream|json/i.test(type)) {
-          const tap = new MarkerTap({ sse: /event-stream/i.test(type), found: m => {
-            try { onMarker({ key, at: Date.now(), ...requestFacts(sent), ...m }); } catch { /* the reply goes on regardless */ }
+        if ((onMarker || watch) && req.method === 'POST' && !reply.headers['content-encoding'] && (reply.statusCode ?? 0) < 300 && /event-stream|json/i.test(type)) {
+          const tap = new MarkerTap({ progress: watch ? report : null, sse: /event-stream/i.test(type), found: m => {
+            try { onMarker?.({ key, at: Date.now(), ...requestFacts(sent), ...m }); } catch { /* the reply goes on regardless */ }
           } });
           reply.on('data', c => tap.push(c));
           reply.on('end', () => tap.end());

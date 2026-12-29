@@ -15,7 +15,9 @@
  * The plugin wraps the token meter and compaction stream once. At adapter preparation it also removes foreign reasoning from the
  * outgoing request, and for local models it sets the request's reply ceiling. The real Harness tests exercise these hooks.
  */
+import { installToolIndex } from './basalt-tool-index.mjs';
 import { existsSync } from 'node:fs';
+import { kvPressure, refusedWindow } from '../../context-pressure.mjs';
 import { optimizeContext, savedContextOptimizer } from '../context-optimizer.mjs';
 import { replyCap } from '../reply-cut.mjs';
 import { contextAwareStream, densityOf, estimateMessage, estimateTools, isContextOverflow, MAX_DENSITY, pressureNow, promptTokensOf, splitMessages, summaryBudget, usageOfEvent, WINDOW_SLACK, withSummaryLanguage } from '../context-budget.mjs';
@@ -62,12 +64,53 @@ export function apply(ctx, config = {}) {
   const paused = () => pauseFile && existsSync(pauseFile);
   const pauseReason = 'Agent work is paused for the Strata update.';
   if (pauseFile) ctx.on('tools/pre-execute', (exec, next) => paused() ? { kind: 'deny', reason: pauseReason } : next());
+  ctx.inject(['tools', 'systemPrompt'], installToolIndex);
   const meter = ctx.tokenMeter;
   const llm = ctx.llm;
   const optimizer = savedContextOptimizer(config.contextOptimizer);
   let optimizing = false;
   let lastOptimization = null;
   const log = (level, text) => { try { ctx.logger?.[level]?.(`strata-context: ${text}`); } catch { /* logging never blocks */ } };
+
+  // A local refusal may arrive far below the configured window. Only the
+  // failing session learns the smaller working range, never the model profile.
+  const pressure = new Map();
+  function learned(id) {
+    const row = pressure.get(String(id));
+    return row?.expires > Date.now() ? row.limit : 0;
+  }
+  function rememberLimit(id, limit) {
+    if (!id || !(limit >= 2048)) return;
+    const key = String(id);
+    pressure.delete(key);
+    if (pressure.size >= 128) pressure.delete(pressure.keys().next().value);
+    pressure.set(key, { limit, expires: Date.now() + 15 * 60_000 });
+  }
+  async function* measuredStream(source, options) {
+    let visible = false;
+    for await (const chunk of contextAwareStream(source)) {
+      if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type?.startsWith('tool-call')) visible = true;
+      const failure = chunk.type === 'finish' && chunk.reason?.kind === 'error' && chunk.reason.failure;
+      if (failure && !visible && !options?.purpose && isLocalRoute(options?.provider)
+          && !options.signal?.aborted && options.messages?.some(m => m.role === 'assistant' || m.role === 'tool')) {
+        const sample = bySessionId.get(String(options.sessionId));
+        const price = Math.max(sample?.real ?? 0, options.messages.reduce((sum, m) => sum + estimateMessage(m), 0));
+        const refused = kvPressure(failure, price);
+        if (refused || isContextOverflow(failure)) {
+          const limit = refused ? Math.floor(refused * .8) : refusedWindow(failure.message, 0);
+          rememberLimit(options.sessionId, limit);
+          if (refused) {
+            // The Harness will only replay after it has committed a smaller
+            // conversation. Its overflow retry budget is one per model step.
+            yield { ...chunk, reason: { ...chunk.reason, failure: { ...failure,
+              code: 'CONTEXT_WINDOW_EXCEEDED', message: '当前对话已达到引擎的可用缓存上限，正在压缩较早的消息。' } } };
+            continue;
+          }
+        }
+      }
+      yield chunk;
+    }
+  }
 
   // 1. The measured size of the prompt, from the model server's own report for each answer.
   if (meter && typeof meter.measure === 'function' && !wrapped.has(meter)) {
@@ -90,6 +133,7 @@ export function apply(ctx, config = {}) {
         if (session.id) {
           bySessionId.delete(String(session.id));
           careful.delete(String(session.id));
+          pressure.delete(String(session.id));
         }
         return;
       }
@@ -115,7 +159,7 @@ export function apply(ctx, config = {}) {
     const original = llm.stream;
     llm.stream = function stream(options) {
       if (paused()) throw new Error(pauseReason);
-      if (options?.purpose !== 'compaction') return contextAwareStream(original.call(this, options));
+      if (options?.purpose !== 'compaction') return measuredStream(original.call(this, options), options);
       return summaryStream.call(this, options, original);
     };
   }
@@ -163,7 +207,7 @@ export function apply(ctx, config = {}) {
           }
         }
       } catch { /* keep the history projection even if no ceiling is available */ }
-      return contextAwareStream(stream.call(this, next, snapshot));
+      return measuredStream(stream.call(this, next, snapshot), next);
     };
   }
 
@@ -182,20 +226,35 @@ export function apply(ctx, config = {}) {
           let window = 0;
           if (config) window = (await llm.resolveModelInfo(config.provider, config.model))?.context?.contextWindow ?? 0;
           const outcome = lastOptimization?.sessionId === session.id ? lastOptimization.outcome : null;
-          return { kind: 'success', text: JSON.stringify({ tokens, window, ...(outcome ? { optimizer: outcome } : {}) }) };
+          return { kind: 'success', text: JSON.stringify({ tokens, window, workingLimit: learned(session.id), ...(outcome ? { optimizer: outcome } : {}) }) };
         } catch (e) { return { kind: 'error', text: `strata-context: ${e.message}` }; }
       },
     });
   });
 
   /** A finished stream: its chunks, the text it wrote and why it ended. */
-  async function drain(iterable) {
+  async function drain(open, options) {
+    const tooBig = error => isLocalRoute(options.provider) &&
+      kvPressure(error, options.messages.reduce((n, m) => n + estimateMessage(m), 0));
     let text = '', finish = null;
     const chunks = [];
-    for await (const chunk of iterable) {
-      chunks.push(chunk);
-      if (chunk.type === 'text-delta') text += chunk.text ?? '';
-      else if (chunk.type === 'finish') finish = chunk.reason;
+    // Adapters can reject synchronously, throw mid-request, or return an
+    // error finish. Only a capacity refusal permits another smaller piece.
+    try {
+      for await (const chunk of open()) {
+        options.signal?.throwIfAborted?.();
+        chunks.push(chunk);
+        if (chunk.type === 'text-delta') text += chunk.text ?? '';
+        else if (chunk.type === 'finish') finish = chunk.reason;
+      }
+    } catch (error) {
+      options.signal?.throwIfAborted?.();
+      if (!isContextOverflow(error) && !tooBig(error)) throw error;
+      finish = { kind: 'error', failure: error };
+    }
+    options.signal?.throwIfAborted?.();
+    if (finish?.kind === 'error' && tooBig(finish.failure)) {
+      finish = { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } };
     }
     return { text, finish, chunks };
   }
@@ -230,7 +289,9 @@ export function apply(ctx, config = {}) {
     const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
     const turnReasoningOff = !compactionReasoning && model?.reasoning?.efforts?.some(effort => effort.id === 'off');
     options = { ...options, ...(turnReasoningOff ? { reasoningEffort: 'off' } : {}), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
-    const window = model?.context?.contextWindow ?? 0;
+    const reported = model?.context?.contextWindow ?? 0;
+    const limitNow = learned(options.sessionId);
+    const window = limitNow ? Math.min(reported || limitNow, limitNow) : reported;
     const messages = options.messages ?? [];
     const key = String(options.sessionId ?? '');
     const summaryTokens = options.maxTokens ?? 4096;
@@ -238,10 +299,11 @@ export function apply(ctx, config = {}) {
     const own = bySessionId.get(key);
     let density = Math.max(careful.get(key) ?? 1, own ? densityOf(own.real, own.estimated) : 1);
     const price = list => list.reduce((n, m) => n + estimateMessage(m), 0) * density;
+    const toolCost = estimateTools({ tools: options.tools });
     const limit = window - summaryTokens - WINDOW_SLACK;
     // The whole request fits by this price: ask as the Harness would (the model server's cache of the conversation is reused).
-    if (price(messages) + estimateTools({ tools: options.tools }) * density <= limit) {
-      const first = await drain(original.call(this, options));
+    if (price(messages) + toolCost * density <= limit) {
+      const first = await drain(() => original.call(this, options), options);
       if (!refusedForSize(first.finish)) { for (const chunk of first.chunks) yield chunk; return; }
       density = Math.min(MAX_DENSITY, density * 1.6);
       careful.set(key, density);
@@ -252,8 +314,8 @@ export function apply(ctx, config = {}) {
     const system = messages[0]?.role === 'system' ? messages[0] : null;
     const body = messages.slice(system ? 1 : 0, -1);
     let tools = options.tools;
-    if (tools && estimateTools({ tools }) * density > window / 3) tools = undefined;   // a long tool list only describes tools: the summary does not need it
-    const fixed = (system ? estimateMessage(system) : 0) * density + estimateTools({ tools }) * density + estimateMessage(instruction) * density;
+    if (tools && (limitNow || toolCost * density > window / 3)) tools = undefined;   // a long tool list only describes tools: the summary does not need it
+    const fixed = (system ? estimateMessage(system) : 0) * density + (tools ? toolCost : 0) * density + estimateMessage(instruction) * density;
     let budget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
     // Keep completed work across a size retry. Re-split the original messages
     // after that boundary, so a retry never clips an already clipped copy.
@@ -268,7 +330,7 @@ export function apply(ctx, config = {}) {
         const carried = summary ? [{ role: 'user', content: [{ type: 'text', text: `<compacted-summary>\n${summary}\n</compacted-summary>` }] }] : [];
         const { tools: _drop, ...rest } = options;
         const piece = { ...rest, ...(tools ? { tools } : {}), messages: [...(system ? [system] : []), ...carried, ...runs[i], instruction] };
-        const { text, finish, chunks } = await drain(original.call(this, piece));
+        const { text, finish, chunks } = await drain(() => original.call(this, piece), piece);
         if (refusedForSize(finish)) { failed = finish; break; }
         // The last piece's answer is the summary the Harness reads; a piece that ended in another error ends the request the same way.
         if (i === runs.length - 1 || finish?.kind === 'error' || finish?.kind === 'aborted') { for (const chunk of chunks) yield chunk; return; }

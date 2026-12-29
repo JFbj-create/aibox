@@ -5,6 +5,17 @@
 
 namespace basalt::platform {
 
+bool discard_memory(void* address, uint64_t bytes) {
+    if (!bytes) return true;
+    const uint64_t page = system_page_size();
+    if (!address || !page || (uintptr_t) address % page || bytes % page) return false;
+#if defined(_WIN32)
+    return DiscardVirtualMemory(address, (SIZE_T) bytes) == ERROR_SUCCESS;
+#else
+    return madvise(address, (size_t) bytes, MADV_DONTNEED) == 0;
+#endif
+}
+
 #if defined(_WIN32)
 namespace {
 constexpr uint64_t kPrefetchStep = 128ull << 10;

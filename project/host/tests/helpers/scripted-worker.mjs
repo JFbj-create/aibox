@@ -93,7 +93,7 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
     const counted = charsPerToken > 0 ? Math.ceil(raw.length / charsPerToken) : 0;
     if (window > 0 && counted > 0 && counted > window - 64) {
       requests.at(-1).refused = counted;
-      return json(400, { error: { type: 'invalid_request_error', message: overflowWording === 'available' ? `request (${counted} tokens) exceeds the available context size (${window} tokens), try increasing it` : `request exceeds the context window: prompt (${counted} tokens) leaves no room to answer in the context (${window}); requests are never truncated` } });
+      return json(400, { error: { type: 'invalid_request_error', message: overflowWording === 'elastic' ? `request exceeds the context window: prompt (${counted} tokens) exceeds the context the KV pool has room for (elastic KV: would take the expert cache below the required slots)` : overflowWording === 'available' ? `request (${counted} tokens) exceeds the available context size (${window} tokens), try increasing it` : `request exceeds the context window: prompt (${counted} tokens) leaves no room to answer in the context (${window}); requests are never truncated` } });
     }
     const shellName = () => (body.tools ?? []).find(t => ['bash', 'pwsh'].includes(t.function?.name))?.function?.name ?? 'bash';
     const shellCommand = (file, value) => (shellName() === 'pwsh' ? `Add-Content -Path '${file}' -Value '${value}'` : `echo ${value} >> ${file}`);

@@ -246,12 +246,12 @@ test('a late context refusal retries only the unsummarised messages', async t =>
 });
 
 /** The scripted model server counting like the engine (3 characters a token here: logs and code) in a 32K window. */
-async function rig(t, { window = 32768, charsPerToken = 3, noCount = false, remote = false, overflowWording } = {}) {
-  const worker = await startScriptedWorker({ window, charsPerToken, noCount, overflowWording });
+async function rig(t, { window = 32768, capacity = window, charsPerToken = 3, noCount = false, remote = false, servers, overflowWording } = {}) {
+  const worker = await startScriptedWorker({ window: capacity, charsPerToken, noCount, overflowWording });
   const dir = mkdtempSync(join(tmpdir(), 'strata-ctx-'));
   const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
   const choice = remote ? { connectionId: 'summary-test', modelId: 'scripted-model' } : undefined;
-  const bridge = createAgentBridge({ dataDir: dir,
+  const bridge = createAgentBridge({ dataDir: dir, tools: () => servers ? { servers, off: new Set(), search: {} } : undefined,
     localInstances: () => remote ? [] : [{ id: 'i', label: 'S', baseUrl: worker.url, modelId: 'scripted-model', context: window, slots: 2 }],
     connections: () => remote ? [{ id: 'summary-test', name: 'Summary test', protocol: 'openai-chat', baseUrl: worker.url,
       models: [{ id: 'scripted-model', contextMax: window, reasoning: false }] }] : [],
@@ -546,4 +546,41 @@ test('the summary request asks for the language of the conversation and leaves t
   assert.match(withSummaryLanguage([{ role: 'user', content: 'x' }])[0].content, /language the person used/);
   assert.deepEqual(withSummaryLanguage([{ role: 'assistant', content: 'x' }]), [{ role: 'assistant', content: 'x' }]);
   assert.deepEqual(withSummaryLanguage([]), []);
+});
+
+test('local 1M route compacts a 300K elastic KV refusal inside the original turn', { skip }, async t => {
+  const { worker, send } = await rig(t, { window: 1048576, capacity: 300000, overflowWording: 'elastic' });
+  for (const n of [1, 2, 3])
+    assert.equal((await send('SCRIPT:echo old' + n + ' ' + dense.repeat(26000))).at(-1).type, 'done');
+  const result = await send('SCRIPT:echo latest ' + dense.repeat(10500));
+  assert.equal(result.at(-1).type, 'done', JSON.stringify(result.at(-1)).slice(0, 500));
+  assert.match(answerOf(result), /^latest/);
+  assert.ok(worker.requests.some(r => r.summary));
+  assert.equal(worker.requests.filter(r => r.refused).length, 1);
+});
+
+test('local agent indexes large MCP services, then exposes the requested schema to the same chat', { skip }, async t => {
+  const mock = `
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (id == null) return;
+      const result = method === 'initialize'
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'catalog', version: '1' } }
+        : method === 'tools/list' ? { tools: Array.from({ length: 285 }, (_, i) => ({
+          name: 'find' + i, description: 'sample '.repeat(190), inputSchema: { type: 'object', properties: {} }
+        })) } : { content: [{ type: 'text', text: 'sample-ok' }] };
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  `;
+  const { worker, send, harnessLog } = await rig(t, { window: 1048576,
+    servers: { catalog: { command: process.execPath, args: ['-e', mock] } } });
+  const result = await send('SCRIPT:call basalt_find_tools {"query":"find237"}');
+  const first = worker.requests[0];
+  assert.ok(first?.toolNames.includes('basalt_find_tools'), harnessLog().slice(-800));
+  assert.ok(!first.toolNames.some(name => name.includes('catalog')));
+  assert.ok(first.promptChars < 100000);
+  assert.match(answerOf(result), /find237/);
+  assert.ok(worker.requests.at(-1).toolNames.includes('mcp__catalog__find237'));
+  assert.match(answerOf(await send('SCRIPT:call mcp__catalog__find237 {}')), /sample-ok/);
 });

@@ -22,7 +22,7 @@ $manifest = [ordered]@{
   platforms = [ordered]@{
     'windows-x86_64' = [ordered]@{
       signature = $signature
-      url = "https://github.com/JFbj-create/Basalt-/releases/download/v$version/$name"
+      url = "https://github.com/JFbj-create/aibox/releases/download/v$version/$name"
     }
   }
 }

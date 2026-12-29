@@ -2,8 +2,8 @@ Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
-Name "Basalt"
-BrandingText "Basalt 0.2.46"
+Name "aibox"
+BrandingText "aibox 0.2.47"
 OutFile "${GENERATOR_OUT}"
 RequestExecutionLevel user
 SilentInstall silent
@@ -17,7 +17,7 @@ Var UninstallSummary
 !define MUI_ABORTWARNING
 !define MUI_UNABORTWARNING
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "$UninstallSummary"
-!define MUI_UNFINISHPAGE_TITLE "Basalt 已卸载"
+!define MUI_UNFINISHPAGE_TITLE "aibox 已卸载"
 !define MUI_UNFINISHPAGE_TEXT "软件及本次选择清理的数据已移除。"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -36,9 +36,9 @@ Function un.onInit
   ${IfNot} ${Errors}
     StrCpy $KeepData "--keep-data"
   ${EndIf}
-  StrCpy $UninstallSummary "将移除 Basalt、安装目录中的组件，以及当前用户的聊天记录、设置和缓存（AppData\Roaming\BasaltLauncher 等）。这些个人数据删除后无法恢复。安装目录之外的独立模型库和系统共享工具不在清理范围内。"
+  StrCpy $UninstallSummary "将移除 aibox、安装目录中的组件，以及当前用户的聊天记录、设置和缓存（AppData\Roaming\BasaltLauncher 等）。这些个人数据删除后无法恢复。安装目录之外的独立模型库和系统共享工具不在清理范围内。"
   ${If} $KeepData != ""
-    StrCpy $UninstallSummary "正在为安装新版本移除旧版 Basalt。此次更新会保留当前用户的聊天记录、设置和缓存。安装目录中的软件组件将移除并重新安装。"
+    StrCpy $UninstallSummary "正在为安装新版本移除旧版 aibox / Basalt。此次更新会保留当前用户的聊天记录、设置和缓存。安装目录中的软件组件将移除并重新安装。"
   ${EndIf}
 FunctionEnd
 
@@ -47,7 +47,7 @@ Section "Uninstall"
   SetOutPath "$PLUGINSDIR"
   File /oname=BasaltMaintenance.exe "${MAINTENANCE_EXE}"
   File /oname=BasaltMaintenance.exe.config "${MAINTENANCE_EXE}.config"
-  DetailPrint "正在关闭 Basalt 并清理软件文件…"
+  DetailPrint "正在关闭 aibox 并清理软件文件…"
   ClearErrors
   ExecWait '"$PLUGINSDIR\BasaltMaintenance.exe" --remove --root "$INSTDIR" $KeepData' $0
   ${If} ${Errors}

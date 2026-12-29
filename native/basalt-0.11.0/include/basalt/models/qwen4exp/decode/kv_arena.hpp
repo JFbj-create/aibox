@@ -51,6 +51,9 @@ public:
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
+    /// Indexer tables and lookup state stay on device even when the larger K/V arrays grow into RAM.
+    void set_device_only(size_t i);
+    uint64_t device_growth(int64_t cells) const;
     /// `map` splits each array's new backing at the grid lines of `cells` cells (0: one mapping per call), so a mapping
     /// starts on a grid line or where an earlier `map` stopped; `unmap` gives back every mapping that starts at or above
     /// its cut, however few calls backed it.
@@ -77,6 +80,9 @@ public:
     static uint64_t map_granularity();
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
+    uint64_t host_bytes() const;
+    uint64_t promote(uint64_t budget, std::string& err);
+    uint64_t demote(uint64_t budget, uint64_t host_reserve, std::string& err);
     /// The bytes array `i` has backed now.
     uint64_t mapped_bytes(size_t i) const { return i < arrays_.size() ? arrays_[i].mapped() : 0; }
     /// The address granularity ranges are reserved and backed in.
@@ -89,6 +95,7 @@ public:
     /// legacy stream before this returns, so a fresh page reads as a page a fresh session zeroed.  On failure what was
     /// mapped stays and `err` says why.
     bool map(int64_t cells, std::string& err);
+    bool map_tiered(int64_t cells, std::string& err, uint64_t& gpu_budget, uint64_t host_reserve);
     /// Gives back the backing past the first `cells` cells, as far as whole mappings allow (a mapping that also holds
     /// cells below `cells` stays).  Waits for the device first.
     bool unmap(int64_t cells, std::string& err);
@@ -96,6 +103,7 @@ public:
     uint64_t unmap_bytes(int64_t cells) const;
 
 private:
+    bool map_impl(int64_t cells, std::string& err, uint64_t* gpu_budget, uint64_t host_reserve);
     struct Extent { uint64_t off, bytes; };   // one mapping: what a `map` backed up to a grid line, the unit `unmap` gives back
     struct Array {
         std::unique_ptr<ElasticArray> range;   // the address range and its backing

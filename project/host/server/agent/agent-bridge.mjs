@@ -53,6 +53,7 @@ export const MAX_RECOVERY_PROMPTS = 2;
 /** Replies the agent started by itself (a background command finished) that ended while no page was attached, kept per chat until a page takes them (#6070 review). */
 export const WOKEN_KEPT = 8;
 import { buildAnswer, parseQuestions } from './user-questions.mjs';
+import { contextLimits, textPrice } from '../context-pressure.mjs';
 import { BASE_TOKENS, COUNT_ABOVE_CHARS, FIT_TEXT, countTokens, decideFit, fill, grouped } from './context-fit.mjs';
 import { PlanStore, planPrompt, parsePlan, parsePoints, stepObjective, stepLine, firstSentence, stepSummary, planAsPrompt, editedSteps, planView, researchPrompt, researchWritePrompt, RESEARCH_NUDGE, parseSources } from './plan.mjs';
 
@@ -473,13 +474,17 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     if (known && cwd && known.cwd && resolve(known.cwd) !== resolve(cwd)) { delete sessionMap[c.id]; persist(); known = null; }
     // The model gained picture reading since this session was created: start a fresh Harness session so read_image sees the new image capability
     // (the earlier conversation is carried into its first message, as for any fresh session).
-    // A Harness session keeps its rendered prompt history. Reusing it after an
-    // engine/model switch makes Basalt read the previous model's giant prompt
-    // again and can make a one-line message look like a 100K+ request.
-    if (known && ((modelId && (!known.modelId || known.modelId !== modelId)) || (contextWindow > 0 && (!known.contextWindow || known.contextWindow !== contextWindow)))) { delete sessionMap[c.id]; persist(); known = null; }
+    // A model change inside one chat keeps the structured messages, including
+    // tool evidence. selectModel and the context plugin discard foreign replay
+    // state and remeasure the new window before the next request.
     if (known && known.vision === false && vision === true) { delete sessionMap[c.id]; persist(); known = null; }
     if (known) {
-      if (typeof vision === 'boolean' && known.vision !== vision) { sessionMap[c.id] = { ...known, vision }; persist(); }
+      if ((typeof vision === 'boolean' && known.vision !== vision) ||
+          (modelId && known.modelId !== modelId) || (contextWindow > 0 && known.contextWindow !== contextWindow)) {
+        sessionMap[c.id] = { ...known, ...(modelId && { modelId }), ...(contextWindow > 0 && { contextWindow }),
+          ...(typeof vision === 'boolean' && { vision }) };
+        persist();
+      }
       return { sessionId: known.sessionId, fresh: false };
     }
     const created = await createSessionWhenReady(() => boundedRpc(runtime, 'session/create', { request: { cwd } }, signal), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => signal?.aborted });
@@ -639,7 +644,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     emit({ type: 'queued', requestId });
     reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
-    const setupSignal = AbortSignal.any([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
+    let setupSignal = AbortSignal.any([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
     const readySignal = signal ? AbortSignal.any([setupSignal, signal]) : setupSignal;
     const { rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, readySignal), readySignal);
     setupSignal.throwIfAborted();
@@ -669,7 +674,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const sampling = proxyBase && route.shaped ? expertSampling() : null;
     const provider = agentProvider(route, { budget, sampling, forwardAlways });
     const wanted = `${provider}/${route.modelId}/${level ?? ''}/${route.vision ? 'v' : ''}`;
-    if (c.route !== wanted || c.routeGeneration !== runtime.generation || c.vision !== !!route.vision) {
+    if (fresh || c.route !== wanted || c.routeGeneration !== runtime.generation || c.vision !== !!route.vision) {
       const select = effort => boundedRpc(runtime, 'session/selectModel', { request: { sessionId, provider, model: route.modelId, ...(effort ? { reasoningEffort: effort } : {}) } }, setupSignal);
       try {
         try { await select(level); } catch (e) { if (!level || e.code === 'session/not-found' || agentUnreachable(e)) throw e; await select(null); }
@@ -689,8 +694,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // Does the message fit the model's window? Asked before anything is sent, with the model server's own count (context-fit.mjs). A message
     // that fits once the older messages are a summary is sent after a summary; one that can never fit is not sent, and the person is told
     // plainly and offered the two ways out. Whatever cannot be counted goes through: the Harness recovers from a refusal by itself.
+    let fittedPrompt;
     if (!goal && !adopt && route.kind === 'local') {
-      const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, history, message }).catch(() => null), setupSignal);
+      const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, history, message, signal: readySignal }).catch(() => null), readySignal);
+      fittedPrompt = fit?.prompt;
       if (fit?.action === 'too-large') {
         reporter.clear();
         const values = [grouped(fit.tokens), grouped(fit.window)];
@@ -700,8 +707,11 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (fit?.action === 'summarize') {
         reporter.set({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
-        const done = await beforeAbort(() => compactChat(runtime, sessionId, setupSignal), setupSignal);
-        reporter.clear();
+        // /compact reads the older conversation: allow the same time as a long
+        // local inference, not merely the short session-start RPC deadline.
+        setupSignal = AbortSignal.any([c.startAbort.signal, ...(signal ? [signal] : []), AbortSignal.timeout(2 * 60 * 60_000)]);
+        const done = await beforeAbort(() => compactChat(runtime, sessionId, setupSignal, fit.before), setupSignal);
+        reporter.set({ phase: 'waiting', code: 'after-summary', text: '正在提交对话…' });
         if (done.ok) emit(summarizedNote(done.before, done.after, fit.window));
       }
     }
@@ -713,7 +723,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     guard = goal ? new GoalGuard() : new TurnGuard({ plan: !!planTask });
     projector.onStatus = update => { if (!turn?.parentOpen && turn?.children.size && [...turn.children.values()].some(h => !h.done) && update.phase === 'waiting') return; reporter.set(update); };
     const turn = {
-      sessionId, projector, route, runtime, requestId, live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
+      reporter, sessionId, projector, route, runtime, requestId, live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
       ended: deferred(), follow: null, snapshot: deferred(), finished: false, prompted: false, stopBeforePrompt: false,
       abortFromRuntime: reason => finishTurn(reason), finish: failure => finishTurn(failure),
       // Helper agents (subagents) the Harness started for this chat, and the state of the run around them.
@@ -1457,7 +1467,7 @@ ${note.text}
       // Nothing to send: the Harness already started this turn, and its events are replayed from the one that opened it.
     } else {
       let prompt = message;
-      if (fresh && history.length) prompt = withEarlierConversation(history, message);
+      if (fresh && history.length) prompt = fittedPrompt ?? withEarlierConversation(history, message);
       fix.texts.add(prompt); fix.since = Date.now();
       try {
         await Promise.race([
@@ -1972,53 +1982,67 @@ ${note.text}
    * Harness acknowledges a cancel as admitted, not as done.
    */
   /** What the chat holds now and the model's window, as the context plugin measures them (null when it cannot be read). */
-  async function contextOf(runtime, sessionId) {
+  async function contextOf(runtime, sessionId, signal) {
     try {
-      const r = await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/strata-context', submittedAttachments: [] });
+      const deadline = AbortSignal.timeout(2500);
+      const probe = signal ? AbortSignal.any([deadline, signal]) : deadline;
+      const r = await beforeAbort(() => runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/strata-context', submittedAttachments: [] }, { signal: probe }), probe);
       if (r?.result?.kind !== 'success') return null;
       const v = JSON.parse(String(r.result.text));
-      return Number.isFinite(v.tokens) ? { tokens: Math.round(v.tokens), window: Number(v.window) > 0 ? Math.round(v.window) : 0 } : null;
+      return Number.isFinite(v.tokens) ? { tokens: Math.round(v.tokens), workingLimit: Number(v.workingLimit) || 0, window: Number(v.window) > 0 ? Math.round(v.window) : 0 } : null;
     } catch { return null; }
   }
 
-  /** The decision of context-fit.mjs for the message about to be sent, or null when the model server cannot count it. */
-  async function fitCheck({ runtime, route, sessionId, fresh, history, message }) {
+  async function fitCheck({ runtime, route, sessionId, fresh, history, message, signal }) {
     const inst = localInstances().find(i => i.id === route.instanceId);
     if (!inst || !(route.contextWindow > 0)) return null;
     const carried = fresh && history.length ? withEarlierConversation(history, message) : message;
-    const count = text => countTokens({ baseUrl: inst.baseUrl, key: inst.key, model: inst.modelId, text });
-    // Even a short new message can overflow a nearly full existing conversation.
-    // Its UTF-8 byte count is a conservative upper bound; long pastes use the engine tokenizer.
-    let tokens = carried.length < COUNT_ABOVE_CHARS ? Buffer.byteLength(carried, 'utf8') : await count(carried);
-    if (tokens == null) return null;
-    const now = fresh ? null : await contextOf(runtime, sessionId);
-    const window = now?.window || route.contextWindow;
-    const pressure = now?.tokens ?? 0;
-    // Where the Harness starts summarising by itself on this window (profile.mjs: the reply keeps its room, then the headroom;
-    // STRATA_COMPACTION_THRESHOLD_RATIO moves the pressure fraction the same way the generated profile tells the Harness to).
-    const reply = localOutputBudget(window);
-    const threshold = compactionThreshold(window, reply);
-    let verdict = decideFit({ window, pressure, messageTokens: tokens, threshold });
-    // The earlier conversation carried into a fresh session is what pushed it over: send the message alone instead.
-    if (verdict.action === 'too-large' && carried !== message) {
-      const alone = await count(message);
-      if (alone != null) { tokens = alone; verdict = decideFit({ window, pressure, messageTokens: alone, threshold }); }
+    const before = fresh ? null : await contextOf(runtime, sessionId, signal);
+    const window = Math.min(route.contextWindow, before?.window || Infinity);
+    const usable = Math.min(window, contextLimits(inst).usable || Infinity, before?.workingLimit || Infinity);
+    const pressure = before?.tokens ?? 0;
+    const threshold = Math.min(compactionThreshold(window, localOutputBudget(window)), Math.floor(usable * .9));
+    const evaluate = messageTokens => decideFit({ window, pressure, messageTokens, threshold });
+    // If even one token per byte fits comfortably there is no need to query the
+    // tokenizer. An unavailable tokenizer can trigger compaction, never a veto.
+    async function measure(text) {
+      const bytes = Buffer.byteLength(text);
+      if (evaluate(bytes).action === 'send' && (fresh || pressure + bytes < threshold)) return { action: 'send', tokens: bytes };
+      const exact = text.length >= COUNT_ABOVE_CHARS || evaluate(bytes).action === 'too-large'
+        ? await countTokens({ baseUrl: inst.baseUrl, key: inst.key, model: inst.modelId, text, signal, timeoutMs: 3500 }) : null;
+      const tokens = exact ?? textPrice(text);
+      let verdict = evaluate(tokens);
+      if (verdict.action === 'too-large' && exact == null)
+        verdict = { action: pressure > BASE_TOKENS ? 'summarize' : 'send' };
+      if (!fresh && pressure > BASE_TOKENS && verdict.action === 'send' && pressure + tokens >= threshold && usable < window)
+        verdict = { action: 'summarize' };
+      return { ...verdict, tokens };
     }
-    return { ...verdict, tokens, window, pressure };
+    let verdict = await measure(carried);
+    let prompt = carried;
+    if (verdict.action === 'too-large' && carried !== message) {
+      prompt = message;
+      verdict = await measure(message);
+    }
+    return { ...verdict, window, pressure, before, prompt };
   }
 
   /**
    * Summarise the older part of a chat with the Harness's /compact and say what happened. Never throws.
    * ok:true carries the figures before and after; ok:false says why (nothing to summarise, busy, failed).
    */
-  async function compactChat(runtime, sessionId, signal) {
-    const before = await contextOf(runtime, sessionId);
+  async function compactChat(runtime, sessionId, signal, measured) {
+    const before = measured ?? await contextOf(runtime, sessionId, signal);
     let result;
     try { result = (await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/compact', submittedAttachments: [] }, { signal }))?.result; }
     catch (e) { return { ok: false, reason: /not.found|no such/i.test(String(e.message)) ? 'nothing' : 'failed', before, text: String(e.message ?? e) }; }
     const text = String(result?.text ?? '');
     log('agent · compact: ' + (result?.kind ?? 'none') + ' ' + text.slice(0, 140));
-    if (result?.kind === 'success' && /^Compacted/i.test(text)) return { ok: true, before, after: await contextOf(runtime, sessionId) };
+    if (result?.kind === 'success' && /^Compacted/i.test(text)) {
+      const after = await contextOf(runtime, sessionId, signal);
+      if (before && after && after.tokens >= before.tokens) return { ok: false, reason: 'nothing', before, after, text };
+      return { ok: true, before, after };
+    }
     if (result?.kind === 'success') return { ok: false, reason: 'nothing', before, text };
     if (/active compaction|not idle/i.test(text)) return { ok: false, reason: 'busy', before, text };
     // The Harness cannot make a summary smaller than what is left when the chat holds little beyond its first prompt: that is nothing to summarise, not a failure.
@@ -2310,7 +2334,29 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, chatOfSession, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+  function noteLocalProgress(chatId, instanceId, progress) {
+    const turn = chats.get(chatId)?.turn;
+    if (!turn || turn.finished || turn.stopping || turn.route?.instanceId !== instanceId) return;
+    const { processed, total } = progress;
+    if (progress.queued) {
+      turn.reporter.set({ phase: 'waiting', code: 'local-queued', text: '等待本机引擎空出对话槽…' });
+      return;
+    }
+    if (progress.admitted) {
+      turn.lastActivity = Date.now();
+      turn.reporter.set({ phase: 'waiting', code: 'reading-prompt', text: 'Reading your message…' });
+      return;
+    }
+    if (!Number.isSafeInteger(processed) || !Number.isSafeInteger(total) || total <= 0 || processed < 0 || processed > total) return;
+    turn.lastActivity = Date.now();
+    turn.reporter.set({ phase: 'waiting', code: 'local-prefill',
+      text: '预填充 ' + grouped(processed) + ' / ' + grouped(total) + ' · ' + Math.floor(processed * 100 / total) + '%',
+      args: { processed, total, ...(Number.isFinite(progress.time_ms) && progress.time_ms > 0 &&
+        Number.isSafeInteger(progress.cache) && progress.cache >= 0 && progress.cache < processed
+        ? { prefillRate: (processed - progress.cache) * 1000 / progress.time_ms } : {}) } });
+  }
+
+  return { noteLocalProgress, prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, chatOfSession, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
 }
 
 /** A goal that stopped by itself, in words. */

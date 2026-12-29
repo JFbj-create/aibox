@@ -123,7 +123,7 @@ fn running_install_dir() -> Option<PathBuf> {
     Some(PathBuf::from(strip_win_prefix(&parent.to_string_lossy())))
 }
 
-/// Windows: read the registered install folder from HKCU (`Software\Strata\Strata` or `Uninstall\Strata\InstallLocation`).
+/// Windows: read the registered install folder from HKCU (`Software\Basalt\Basalt` or `Uninstall\Strata\InstallLocation`).
 #[cfg(windows)]
 fn registered_install_dir() -> Option<PathBuf> {
     use std::ffi::OsString;
@@ -167,8 +167,8 @@ fn registered_install_dir() -> Option<PathBuf> {
         if s.is_empty() { None } else { Some(s) }
     }
 
-    read_hkcu_str(r"Software\Strata\Strata", None)
-        .or_else(|| read_hkcu_str(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Strata", Some("InstallLocation")))
+    read_hkcu_str(r"Software\Basalt\Basalt", None)
+        .or_else(|| read_hkcu_str(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Basalt", Some("InstallLocation")))
         .map(|s| PathBuf::from(strip_win_prefix(&s)))
 }
 
@@ -262,7 +262,7 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
     let updater = updater_for(app)?;
     let update = match updater.check().await.map_err(|e| e.to_string())? {
         Some(update) => update,
-        None => return Err("There is no newer version of the Strata app.".into()),
+        None => return Err("There is no newer version of the aibox app.".into()),
     };
     {
         let mut p = progress.lock().unwrap();
@@ -306,7 +306,7 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
     // path may panic: launch_installer and what it calls (path and argument handling, the log, the progress lock) return a reason as a Result instead.
     match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
-            update_log("the installer started; closing Strata for it");
+            update_log("the installer started; closing aibox for it");
             lock_progress(&progress).state = "done";
             app.exit(0);
         }
@@ -328,7 +328,7 @@ fn update_log(text: &str) {
 #[cfg(windows)]
 fn install_fallback(app: &AppHandle, staged: &StagedUpdate, _progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
     if let Some(log) = crate::desktoplog::run_log() {
-        log.line("shell", &format!("app update: {first}; starting Strata again"));
+        log.line("shell", &format!("app update: {first}; starting aibox again"));
     }
     // The app starts again and its host is a new process: the reason would be gone. It is left in a small file the new host reads (#10194), so the update
     // job says why the installer did not start instead of only that the old version came back.

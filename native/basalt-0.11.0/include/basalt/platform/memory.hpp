@@ -266,6 +266,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
+/// Discards page-aligned private committed memory whose contents are no longer used; keeps its address reserved.
+bool discard_memory(void* address, uint64_t bytes);
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();

@@ -18,7 +18,7 @@ export function ComfyPackForm({pack,onDone,onCancel}:{pack?:ComfyPack;onDone:(pa
   useEffect(()=>{if(!path.trim()||path===pack?.path)return;const timer=window.setTimeout(()=>void detect(path),650);return()=>window.clearTimeout(timer);},[path,pack?.path]);
   const encoderList=encoders.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
   return <form className="stack" onSubmit={e=>{e.preventDefault();setBusy(true);setError('');void (pack?api.put<ComfyPack>(`/api/basalt/comfy/models/${pack.id}`,{name,path,vae,textEncoders:encoderList,modelKind:kind}):api.post<ComfyPack>('/api/basalt/comfy/models',{name,path,vae,textEncoders:encoderList,modelKind:kind})).then(onDone).catch(e=>setError(comfyMessage(e))).finally(()=>setBusy(false));}}>
-    <p className="small muted">只需填写模型本体地址。Basalt 会自动扫描同目录及常见子目录，识别 VAE 和文本编码器；模型文件始终留在原位置。</p>
+    <p className="small muted">只需填写模型本体地址。aibox 会自动扫描同目录及常见子目录，识别 VAE 和文本编码器；模型文件始终留在原位置。</p>
     <label className="input-field"><span>模型名称（可选）</span><input className="st-input" value={name} onChange={e=>setName(e.target.value)} placeholder="例如：我的 FLUX.1"/></label>
     <label className="input-field"><span>模型加载方式</span><Select ariaLabel="图像模型加载方式" value={kind} onChange={v=>setKind(v as typeof kind)} options={[{value:'checkpoint',label:'完整 Checkpoint · SD / SDXL 等'},{value:'diffusion',label:'独立扩散模型 · FLUX / WAN 等'}]}/></label>
     <label className="input-field"><span>模型本体地址</span><input className="st-input" required value={path} onChange={e=>{setPath(e.target.value);setDetection(null);}} onBlur={()=>void detect()} placeholder="D:\Models\diffusion_models\模型.safetensors"/><small className="muted">支持 Safetensors、CKPT、GGUF。输入完整路径后会自动识别其余组件。</small></label>

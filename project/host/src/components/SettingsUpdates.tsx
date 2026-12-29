@@ -48,7 +48,7 @@ export function SettingsUpdates() {
         setConfirmError('');
         setStarting(true);
         try {
-            // Basalt (the app) goes through the same one-click job as the sidebar button: it stops a loaded model itself and starts it again after the restart.
+            // aibox (the app) goes through the same one-click job as the sidebar button: it stops a loaded model itself and starts it again after the restart.
             if (kind === 'update-strata') await startSeamlessUpdate();
             else await nativeAction('operations', { kind });
             closeConfirm();
@@ -86,36 +86,35 @@ export function SettingsUpdates() {
     function versionRow(name: string, version: string | undefined, update?: SoftwareUpdate) {
         const labels: Record<SoftwareUpdate['status'], string> = { available: 'Update available', current: 'Up to date', unavailable: 'Check unavailable', error: 'Check failed', 'no-releases': 'No release yet' };
         return <div className="settings-version" data-update={update?.status}>
-      <Icon name={name === 'Basalt' ? 'layers' : 'engine'} size={20}/>
-      <span><strong>{tr(name)}</strong><small>{tr(version ?? 'Version unavailable')}</small>{tr(!checking && update ? <small className="settings-version__message">{tr(update.message)}</small> : null)}{tr(!checking && name === 'Basalt' && update?.installPathWarning ? <small className="settings-version__message" role="status">{update.installPathWarning}</small> : null)}{tr(!checking && name === 'Basalt' && update?.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{update.details}</p></details> : null)}</span>
-      {tr(!checking && update?.status === 'available' ? (native?.available ? <Btn size="sm" variant="primary" disabled={!!active || update.canInstall === false} onClick={() => { setConfirmError(''); setConfirm(name === 'Basalt' ? 'update-strata' : 'update-engine'); }}>{tr("Update available")}</Btn> : update.releaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={update.releaseUrl} target="_blank" rel="noreferrer" title={tr("Open the release page to update this installation")}>{tr("Update available")}<Icon name="download" size={15}/></a> : <span className="settings-version__label">{tr(labels[update.status])}</span>) : <span className="settings-version__label">{tr(checking ? 'Checking…' : update ? labels[update.status] : version === 'Not installed' ? 'Not installed' : 'Installed')}</span>)}
+      <Icon name={name === 'aibox' ? 'layers' : 'engine'} size={20}/>
+      <span><strong>{tr(name)}</strong><small>{tr(version ?? 'Version unavailable')}</small>{tr(!checking && update ? <small className="settings-version__message">{tr(update.message)}</small> : null)}{tr(!checking && name === 'aibox' && update?.installPathWarning ? <small className="settings-version__message" role="status">{update.installPathWarning}</small> : null)}{tr(!checking && name === 'aibox' && update?.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{update.details}</p></details> : null)}</span>
+      {tr(!checking && update?.status === 'available' ? (native?.available ? <Btn size="sm" variant="primary" disabled={!!active || update.canInstall === false} onClick={() => { setConfirmError(''); setConfirm(name === 'aibox' ? 'update-strata' : 'update-engine'); }}>{tr("Update available")}</Btn> : update.releaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={update.releaseUrl} target="_blank" rel="noreferrer" title={tr("Open the release page to update this installation")}>{tr("Update available")}<Icon name="download" size={15}/></a> : <span className="settings-version__label">{tr(labels[update.status])}</span>) : <span className="settings-version__label">{tr(checking ? 'Checking…' : update ? labels[update.status] : version === 'Not installed' ? 'Not installed' : 'Installed')}</span>)}
     </div>;
     }
     const failure = currentUpdateFailure(native?.jobs ?? []);
     const rawFailureText = failure ? jobErrorText(failure, native?.jobs ?? []) : '';
-    const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:Basalt|engine) in Settings\.$/.test(rawFailureText)
+    const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:aibox|engine) in Settings\.$/.test(rawFailureText)
         ? 'A model is running. Unload it in Models first, then try again.'
         : rawFailureText;
     return <>
-    <p className="small muted">Basalt 客户端更新和推理引擎更新分开处理。手动检测会逐一检查所有已安装的本地推理引擎；服务型引擎显示上游版本，但由其部署环境负责更新。</p><div className="settings-versions" aria-busy={checking}>
-      {tr(versionRow('Basalt', appVersion, result?.strata))}
+    <p className="small muted">aibox 客户端更新和推理引擎更新分开处理。手动检测会逐一检查所有已安装的本地推理引擎；服务型引擎显示上游版本，但由其部署环境负责更新。</p><div className="settings-versions" aria-busy={checking}>
+      {tr(versionRow('aibox', appVersion, result?.strata))}
       <BasaltEngines/>
-      {result?.engines?.some(e=>e.installed && e.available)?<div className="settings-update-actions"><Btn size="sm" disabled={starting} onClick={async()=>{setStarting(true);setError('');try{await api.post('/api/basalt/engines/update-all',{});}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setStarting(false);}}}>更新全部已安装引擎</Btn><span className="small muted">各引擎依次下载、校验并安装，当前模型继续运行，下一次加载使用新版本。</span></div>:null}
       <div className="settings-update-actions"><Btn size="sm" icon="refresh" disabled={checking} className={checking ? 'settings-update-checking' : undefined} onClick={() => void check()}>{tr(checking ? 'Checking…' : error || result?.strata.status === 'error' ? 'Try again' : result ? 'Check again' : 'Check for updates')}</Btn></div>
       <div className="settings-update-inline" role="status" aria-live="polite">{tr(checking ? 'Checking for new versions…' : error ? <span className="inline-error">{tr(error)}</span> : result ? <><span className="sr-only">{tr(result.strata.message)} {tr(result.engine.message)} </span>{tr("Checked at ")}{tr(checkedLabel(result.checkedAt))}</> : null)}</div>
       {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
     </div>
     {tr(active ? <NativeProgress job={active}/> : null)}
     <EngineUpdateDialog open={confirm === 'update-engine' && withModel} onClose={closeConfirm}/>
-    <Dialog open={!!confirm && !(confirm === 'update-engine' && withModel)} compact title={tr(confirm === 'update-strata' ? 'Update Basalt?' : 'Update engine?')} onClose={closeConfirm} actions={<><Btn onClick={closeConfirm}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!active || starting} onClick={() => void operate(confirm)}>{tr(starting ? 'Starting…' : 'Update')}</Btn></>}>{confirm === 'update-strata' ? <p>{tr("客户端将在后台下载更新并校验签名，等待当前任务结束后静默安装并重新打开。模型、对话和设置会保留。")}</p> : <p>{tr("引擎将在后台下载并校验，安装完成后供下次加载模型使用。当前模型会继续运行。")}</p>}{tr(active ? <p className="small muted" role="status">{tr("Another update is still running. Wait for it to finish.")}</p> : null)}{tr(confirmError ? <p className="inline-error" role="alert">{confirmError}</p> : null)}{tr(confirm === 'update-strata' && result?.strata?.installPathWarning ? <p className="small muted" role="status">{result.strata.installPathWarning}</p> : null)}</Dialog>
+    <Dialog open={!!confirm && !(confirm === 'update-engine' && withModel)} compact title={tr(confirm === 'update-strata' ? 'Update aibox?' : 'Update engine?')} onClose={closeConfirm} actions={<><Btn onClick={closeConfirm}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!active || starting} onClick={() => void operate(confirm)}>{tr(starting ? 'Starting…' : 'Update')}</Btn></>}>{confirm === 'update-strata' ? <p>{tr("客户端将在后台下载更新并校验签名，等待当前任务结束后静默安装并重新打开。模型、对话和设置会保留。")}</p> : <p>{tr("引擎将在后台下载并校验，安装完成后供下次加载模型使用。当前模型会继续运行。")}</p>}{tr(active ? <p className="small muted" role="status">{tr("Another update is still running. Wait for it to finish.")}</p> : null)}{tr(confirmError ? <p className="inline-error" role="alert">{confirmError}</p> : null)}{tr(confirm === 'update-strata' && result?.strata?.installPathWarning ? <p className="small muted" role="status">{result.strata.installPathWarning}</p> : null)}</Dialog>
   </>;
 }
 
-/** "Basalt 0.2.34 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
+/** "aibox 0.2.34 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
 export function AboutVersions() {
     const native = useNative();
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
     const [harnessVersion, setHarnessVersion] = useState<string | null>(null);
     useEffect(() => { let alive = true; api.get<{ harness?: { version?: string | null } }>('/api/agent/status').then(s => { if (alive) setHarnessVersion(s.harness?.version ?? null); }).catch(() => undefined); return () => { alive = false; }; }, []);
-    return <p className="settings-about-version"><strong>{tr("Basalt")} {app ?? ''}</strong>{harnessVersion ? <span className="muted"> · {tr("Harness")} {harnessVersion}</span> : null}</p>;
+    return <p className="settings-about-version"><strong>{tr("aibox")} {app ?? ''}</strong>{harnessVersion ? <span className="muted"> · {tr("Harness")} {harnessVersion}</span> : null}</p>;
 }

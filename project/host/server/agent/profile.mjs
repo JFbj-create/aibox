@@ -383,8 +383,11 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       apiKeyEnv: keyEnv,
       retryPolicy: AGENT_RETRY_POLICY,
       // A long prompt read sends only SSE comments, which pi-ai's OpenAI client drops, so its 300 s stream-idle timer would cut the
-      // request five minutes in (#3623). 60 minutes is a backstop: serve ends a hung engine and the bridge's watchdog ends a lost turn.
-      streamIdleTimeoutMs: 60 * 60_000,
+      // request five minutes in (#3623). Large local contexts can take over an
+      // hour on a streamed MoE: allow the same two-hour ceiling as the bridge's
+      // engine-progress grace. Its watchdog still stops lost/stalled turns,
+      // and explicit cancellation remains immediate.
+      streamIdleTimeoutMs: context >= 131072 ? 2 * 60 * 60_000 : 60 * 60_000,
       // The Strata server reads the thinking level from `chat_template_kwargs` (enable_thinking, reasoning_effort) or from a top-level
       // reasoning_effort; a top-level `enable_thinking` (pi-ai's `qwen` format) is ignored, so the model went on thinking with the menu on Off.
       // Inkling-2-Mini thinks like the others (0.2.21): its thinking comes back as reasoning_content, and Off sends none.

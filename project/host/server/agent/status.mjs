@@ -151,6 +151,8 @@ export function withPlainStatus(write, options = {}) {
   reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
   const frame = f => {
     switch (f.type) {
+      case 'compacting': reporter.set({ phase: 'compacting', code: 'compacting', text: '正在压缩较早的对话，完成后继续回答…' }); return;
+      case 'resuming': reporter.set({ phase: 'waiting', code: 'reading-prompt', text: '正在读取压缩后的对话…' }); return;
       case 'start': reporter.set({ phase: 'waiting', code: 'reading-prompt', text: 'Reading your message…' }); break;
       case 'reasoning': reasoning.add(f.text ?? ''); reporter.set({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmtTokens(reasoning.tokens)} tokens`, key: 'Thinking… {0} tokens', values: [fmtTokens(reasoning.tokens)], tokens: reasoning.tokens, args: { tokens: reasoning.tokens } }); break;
       case 'delta': reporter.set({ phase: 'answering', code: 'answering', text: 'Writing the answer…' }); break;

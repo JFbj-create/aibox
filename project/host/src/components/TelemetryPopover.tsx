@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { statusOf, useLiveStatus } from '../lib/live-status';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon, type IconName } from './ui';
 import { contextTokens } from '../lib/experience';
@@ -11,7 +12,7 @@ import { refreshNative, useNative } from '../lib/native';
 import type { Session } from '../lib/types';
 import { api } from '../lib/client';
 import { roomBeforeSummary, type CompactionModel } from '../lib/compaction-room';
-import { conversationReadings } from '../lib/conversation-monitor';
+import { conversationProgress, conversationReadings, conversationRuntime } from '../lib/conversation-monitor';
 import { ConversationSummary, ConversationDetails } from './ConversationMonitor';
 function Chip({ icon, visual, label, live, title, children }: {
     icon?: IconName;
@@ -33,18 +34,20 @@ function Row({ label, value }: {
 export function ChatTelemetry({ session }: {
     session: Session | null;
 }) {
+    const sessions = useStore(s => s.sessions);
     const monitor = useStore(s => s.monitor);
     const hardware = useStore(s => s.hardware);
     const engine = useStore(s => s.engine);
     // The context shown is the one the loaded model runs with (the engine's own --max-context), not a catalog or settings default.
     const native = useNative();
-    const running = native?.instances.find(i => i.id === native.defaultId && i.status === 'ready') ?? native?.instances.find(i => i.status === 'ready');
+    const reading = session?.preferences?.remoteModel ? null : conversationRuntime(native?.instances ?? [], sessions, session);
+    const running = reading?.instance ?? native?.instances.find(i => i.id === native.defaultId && i.status === 'ready') ?? native?.instances.find(i => i.status === 'ready');
     const runningContext = running ? Number(running.metrics?.engine?.max_context) || running.context || undefined : undefined;
     // While a reply is being written the durations keep counting once a second; the readings come from the Monitor's own stream.
     const [now, setNow] = useState(() => Date.now());
     const working = !!session?.messages.some(x => x.streaming);
     useEffect(() => { if (!working) return; setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [working]);
-    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, reading ? { usedTokens: reading.usedTokens, processing: reading.processing } : undefined);
     // #5091: where the assistant starts summarising older messages by itself, from the host (the figure the agent decides on), shown beside the room left.
     const [compaction, setCompaction] = useState<CompactionModel | null>(null);
     useEffect(() => {
@@ -89,6 +92,8 @@ export function ChatTelemetry({ session }: {
 }
 
 export function HeaderContextMeter({ session }: { session: Session | null }) {
+    const frame = useLiveStatus(session?.id);
+    const stream = frame?.code === 'local-prefill' ? frame.args : null;
     const sessions = useStore(s => s.sessions);
     const [open, setOpen] = useState(false);
     const ref = useRef<HTMLButtonElement>(null);
@@ -96,7 +101,8 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const hardware = useStore(s => s.hardware);
     const engine = useStore(s => s.engine);
     const native = useNative();
-    const running = native?.instances.find(i => i.id === native.defaultId && i.status === 'ready') ?? native?.instances.find(i => i.status === 'ready');
+    const reading = session?.preferences?.remoteModel ? null : conversationRuntime(native?.instances ?? [], sessions, session);
+    const running = reading?.instance ?? native?.instances.find(i => i.id === native.defaultId && i.status === 'ready') ?? native?.instances.find(i => i.status === 'ready');
     const runningContext = running ? Number(running.metrics?.engine?.max_context) || running.context || undefined : undefined;
     const [now, setNow] = useState(() => Date.now());
     const working = !!session?.messages.some(x => x.streaming);
@@ -111,13 +117,8 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     useEffect(() => {
         if (!open) return;
         void refreshNative();
-        if (!working) return;
-        const t = setInterval(() => {
-            void refreshNative();
-        }, 700);
-        return () => clearInterval(t);
-    }, [open, working]);
-    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
+    }, [open]);
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, reading ? { usedTokens: reading.usedTokens, processing: reading.processing } : undefined);
     if (m.max === null && !m.hasReplies)
         return null;
     const int = (n: number) => String(Math.round(n));
@@ -131,10 +132,19 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
 
     const rawLive = running?.metrics?.live;
     const slotDetails = Array.isArray(rawLive?.slot_details) ? rawLive.slot_details : [];
-    const conversations = conversationReadings(sessions, session, slotDetails);
+    const conversations = conversationReadings(sessions, session, slotDetails).map(row => {
+        const state = statusOf(row.key);
+        if (!row.is_processing || state?.code !== 'local-prefill') return row;
+        return { ...row, state: 'prefill', prefill_done: Number(state.args?.processed), prompt_tokens: Number(state.args?.total) };
+    });
     const multiSlot = conversations.length > 1;
     const lastReq = running?.metrics?.requests?.[0];
-    const isReadingLive = working && (rawLive?.state === 'reading' || monitor?.phase === 'reading');
+    const ownProgress = working && stream ? conversationProgress({state:'prefill', is_processing:true,
+        prefill_done: Number(stream.processed), prompt_tokens: Number(stream.total)})
+        : reading?.processing ? conversationProgress(reading.slot) : null;
+    const isReadingLive = working && (ownProgress !== null || rawLive?.state === 'reading' || monitor?.phase === 'reading');
+    const prefillPct = ownProgress ?? (!multiSlot && isReadingLive && Number.isFinite(rawLive?.prompt_read) && rawLive?.prompt_total > 0
+        ? Math.min(100, Math.floor(rawLive.prompt_read * 100 / rawLive.prompt_total)) : null);
     const isGeneratingLive = working && (rawLive?.state === 'generating' || monitor?.phase === 'generating' || monitor?.phase === 'thinking');
     const lastReqPpts = lastReq && Number(lastReq.prompt_ms) > 0
         ? (Math.max(0, (Number(lastReq.prompt_tokens ?? 0) - Number(lastReq.reused ?? 0))) || Number(lastReq.prompt_tokens ?? 0)) / (Number(lastReq.prompt_ms) / 1000)
@@ -150,6 +160,7 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
                         ? Number(lastReq.decode_tok_s)
                         : null;
     const livePromptTps: number | null =
+        isReadingLive && Number(stream?.prefillRate) > 0 ? Number(stream?.prefillRate) :
         isReadingLive && Number(rawLive?.prefill_tok_s_mean) > 0
             ? Number(rawLive.prefill_tok_s_mean)
             : working && (monitor?.promptTps ?? 0) > 0
@@ -189,12 +200,13 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
       >
         {!multiSlot && showSpeeds ? (
           <span className="header-speed-group">
-            {liveDecodeTps !== null ? (
+            {prefillPct !== null ? <span className="header-speed-item" data-active>预填充 {prefillPct}%</span> : null}
+            {liveDecodeTps !== null && !isReadingLive ? (
               <span className="header-speed-item" data-active={isGeneratingLive || undefined}>
                 <Num value={liveDecodeTps} format={fmtTps}/>{' tok/s'}
               </span>
             ) : null}
-            {liveDecodeTps !== null && livePromptTps !== null ? <span className="header-speed-sep" aria-hidden="true">·</span> : null}
+            {(prefillPct !== null || liveDecodeTps !== null && !isReadingLive) && livePromptTps !== null ? <span className="header-speed-sep" aria-hidden="true">·</span> : null}
             {livePromptTps !== null ? (
               <span className="header-speed-item" data-active={isReadingLive || undefined}>
                 <Num value={livePromptTps} format={int}/>{' ppts'}

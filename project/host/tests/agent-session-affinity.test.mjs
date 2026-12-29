@@ -18,6 +18,32 @@ test('the real adapter model lookup gains local affinity without mutating remote
   assert.equal(localSessionModel(original,'api-remote'),original);
 });
 
+test('paged Basalt streams progress to the owning chat without modifying SSE or other engines', async t => {
+  const events = [], bodies = [];
+  const payload = 'data: {"prompt_progress":{"total":300000,"processed":215000,"cache":210000}}\n\ndata: [DONE]\n\n';
+  const upstream = http.createServer(async (req,res) => {
+    let data = ''; for await (const chunk of req) data += chunk;
+    bodies.push(JSON.parse(data));
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    res.write(payload.slice(0,18)); res.end(payload.slice(18));
+  });
+  upstream.listen(0,'127.0.0.1'); await once(upstream,'listening');
+  const instance = {id:'slot',engine:'basalt',contextCapacity:{placement:'gpu-first-host'}};
+  const proxy = createLlmProxy({targetOf:()=> 'http://127.0.0.1:' + upstream.address().port + '/v1',
+    samplingNow:()=>null, instanceOf:()=>instance, sessionOf:id=>'chat-'+id, onProgress:(...args)=>events.push(args)});
+  const server = http.createServer((req,res)=>proxy(req,res,'strata-local~s0','/v1/chat/completions'));
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();upstream.closeAllConnections();upstream.close();});
+  for (const id of ['a','b','other']) {
+    if (id==='other') instance.engine = 'strata';
+    const response=await fetch('http://127.0.0.1:'+server.address().port,{method:'POST',headers:{'x-session-id':id},
+      body: JSON.stringify({stream:true,messages:[{role:'user',content:'hello'}]})});
+    assert.equal(await response.text(),payload);
+  }
+  assert.deepEqual(bodies.map(b=>b.return_progress),[true,true,undefined]);
+  assert.deepEqual(events.map(([chat,slot,p])=>[chat,slot,p.processed]),[['chat-a','slot',215000],['chat-b','slot',215000]]);
+});
+
 test('successive agent requests map to the same chat; distinct chats remain isolated', async t => {
   const received=[];
   const upstream=http.createServer(async(req,res)=>{

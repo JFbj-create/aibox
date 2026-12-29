@@ -1,0 +1,41 @@
+{
+  "version": "0.2.47",
+  "product": "aibox",
+  "repository": "JFbj-create/aibox",
+  "clientTests": {
+    "passed": 69,
+    "failed": 0
+  },
+  "catalogTests": {
+    "passed": 12,
+    "failed": 0
+  },
+  "desktopTests": {
+    "passed": 70,
+    "failed": 0
+  },
+  "typecheck": "passed",
+  "frontendBuild": "passed",
+  "ui": {
+    "title": "aibox v0.2.47",
+    "pageErrors": [],
+    "visibleAibox": true,
+    "screenshot": "F:/balast/work/aibox-0.2.47/aibox-ui.png"
+  },
+  "installerBytes": 901035066,
+  "installerSha256": "b1989142cf157d7f9ad527795108af9d7e766c55b123a94c5f4b8304c2d74142",
+  "installerRuntime": {
+    "passed": true,
+    "cases": 29,
+    "powershell": "5.1.26100.10248"
+  },
+  "lifecycle": {
+    "passed": true,
+    "cases": 14,
+    "liveProfilesDeleted": false
+  },
+  "optionalComponents": 22,
+  "allOptionalUnchecked": true,
+  "nativePagingSha256": "9e3eb64625e643db0a48bcd3f29fa9a2523f1aa992e73aefccd53784eb3081c4",
+  "millionTokenGpuStressTested": false
+}

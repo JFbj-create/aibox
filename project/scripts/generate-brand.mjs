@@ -10,7 +10,7 @@ await writeFile(join(brand, 'basalt-app.svg'), svg);
 for (const theme of ['light', 'dark']) {
   const color = theme === 'light' ? '#172c36' : '#edf9f5';
   await writeFile(join(brand, `basalt-mark-${theme}.svg`), svg);
-  await writeFile(join(brand, `basalt-lockup-${theme}.svg`), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 182 48"><svg width="48" height="48" viewBox="0 0 128 128">${mark}</svg><text x="59" y="34" fill="${color}" font-family="Segoe UI,Arial,sans-serif" font-size="31" font-weight="650" letter-spacing="-.8">Basalt</text></svg>`);
+  await writeFile(join(brand, `basalt-lockup-${theme}.svg`), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 182 48"><svg width="48" height="48" viewBox="0 0 128 128">${mark}</svg><text x="59" y="34" fill="${color}" font-family="Segoe UI,Arial,sans-serif" font-size="31" font-weight="650" letter-spacing="-.8">aibox</text></svg>`);
 }
 await writeFile(join(root, 'host/public/favicon.svg'), svg);
 const browser = await chromium.launch({ channel: process.env.BASALT_BRAND_BROWSER ?? 'msedge', headless: true });
@@ -36,4 +36,4 @@ try {
   await writeFile(join(iconRoot, 'icon.ico'), ico);
   await writeFile(join(root, 'host/public/favicon.ico'), ico);
 } finally { await browser.close(); }
-console.log('Basalt Windows and web artwork rebuilt.');
+console.log('aibox Windows and web artwork rebuilt.');

@@ -73,7 +73,7 @@ int run() {
             const int32_t slot = cache.admit(l, e);
             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
         }
-    require(src.pin_cache_complement(cache, err, false, {}, -1, 0), err);
+    require(src.pin_cache_complement(cache, err, true, {}, -1, 0), err);
     require(src.reserve_exchanges(4, err), err);
 
     // an adaptive swap lands: from here the exchange table stays allocated (the case a plain emptiness guard misses)
@@ -139,6 +139,14 @@ int run() {
     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
     src.homes_abort();
     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+    // Homes use separate allocations and an unchanged offset space; they do not pin the compact copy's unused tail.
+    require(src.reclaimable_ram_bytes() > 0, "live homes incorrectly blocked all compact expert RAM reclaim");
+    const uint64_t homes_kept = src.homes_bytes();
+    require(src.release_ram_tail(src.reclaimable_ram_bytes()) > 0, "compact expert RAM was not returned for KV");
+    require(src.homes_bytes() == homes_kept && src.active_resident_bytes() == 0, "reclaim touched independent homes");
+    for (const auto& [l, e] : keep)
+        require(src.has_resident(l, e) && src.equals_file(l, e, src.blob(l, e)), "a homed expert was corrupted by compact RAM reclaim");
+    require(src.equals_file(1, 127, src.blob(1, 127)), "a reclaimed compact expert did not fall back to its model file");
     return 0;
 }
 

@@ -318,6 +318,12 @@ public:
     int64_t blobs() const { return blobs_; }
     uint64_t pinned_bytes() const { return complement_pinned_ && !unpinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
+    /// At a quiescent boundary, release the private host-VMM tail for active KV; kept offsets never move.
+    uint64_t release_ram_tail(uint64_t wanted);
+    uint64_t reclaimable_ram_bytes() const;
+    /// Releases GPU registration of expert RAM while retaining its bytes for CPU reads and staged copies.
+    uint64_t unpin_ram_tail(uint64_t wanted);
+    uint64_t active_resident_bytes() const;
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }

@@ -14,17 +14,17 @@ using System.Windows.Forms;
 using System.Security.Principal;
 using Microsoft.Win32;
 
-[assembly:AssemblyVersion("0.2.46.0")]
-[assembly:AssemblyFileVersion("0.2.46.0")]
-[assembly:AssemblyProduct("Basalt")]
-[assembly:AssemblyTitle("Basalt 0.2.46 Setup")]
+[assembly:AssemblyVersion("0.2.47.0")]
+[assembly:AssemblyFileVersion("0.2.47.0")]
+[assembly:AssemblyProduct("aibox")]
+[assembly:AssemblyTitle("aibox 0.2.47 Setup")]
 
 public static class CompactInstaller {
   const string Magic="BASALT044COMPACT";
   public static readonly JavaScriptSerializer Json=new JavaScriptSerializer(){MaxJsonLength=16*1024*1024};
   public static string Resources;
   static long PayloadOffset,PayloadLength;
-  public static string Log=Path.Combine(WorkDirectory(),"Basalt-0.2.46-compact-install.log");
+  public static string Log=Path.Combine(WorkDirectory(),"Basalt-0.2.47-compact-install.log");
   static string WorkDirectory(){
     if(Directory.Exists(@"F:\")){
       try{string preferred=@"F:\balast\work\installer-runtime";Directory.CreateDirectory(preferred);return preferred;}
@@ -47,7 +47,7 @@ public static class CompactInstaller {
   public static string DefaultRoot(){
     if(Directory.Exists(@"F:\"))return @"F:\balast\Basalt";
     string saved=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Basalt\Basalt","",null) as string;
-    return String.IsNullOrWhiteSpace(saved)?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","Basalt"):saved;
+    return String.IsNullOrWhiteSpace(saved)?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","aibox"):saved;
   }
   static string CleanRegistryPath(object value){
     string text=value==null?"":Convert.ToString(value).Trim();
@@ -92,11 +92,11 @@ public static class CompactInstaller {
     string uninstaller=ExistingUninstaller();
     if(String.IsNullOrWhiteSpace(uninstaller)){if(progress!=null)progress("未发现可用的旧版卸载程序。");return;}
     string root=Root(Path.GetDirectoryName(uninstaller));
-    if(progress!=null)progress("正在卸载旧版 Basalt…");
+    if(progress!=null)progress("正在卸载旧版 aibox / Basalt…");
     await RunUninstaller(uninstaller,root,silent);
     if(HasRegisteredInstallation()||File.Exists(Path.Combine(root,"BasaltLauncher.exe")))throw new Exception("旧版卸载程序已退出，但仍有安装记录或主程序残留。请完成卸载后重试。");
     try{File.Delete(uninstaller);}catch{}
-    if(progress!=null)progress("旧版 Basalt 已卸载，正在打开安装页面…");
+    if(progress!=null)progress("旧版 aibox / Basalt 已卸载，正在打开安装页面…");
   }
   public static Task RunUninstaller(string uninstaller,string root,bool silent){
     root=Root(root);
@@ -114,12 +114,12 @@ public static class CompactInstaller {
   public static int PrepareExistingInstallation(){
     if(!HasExistingInstallation())return 0;
     string root=ExistingInstallRoot();
-    var choice=MessageBox.Show("检测到电脑中已经安装 Basalt。\n\n安装新版本前需要先卸载旧版本：\n"+root+"\n\n点击“是”打开卸载程序；卸载完成后才会进入新的安装页面。","检测到已有 Basalt",MessageBoxButtons.YesNo,MessageBoxIcon.Information);
+    var choice=MessageBox.Show("检测到电脑中已经安装 aibox 或旧版 Basalt。\n\n安装新版本前需要先卸载旧版本：\n"+root+"\n\n点击“是”打开卸载程序；卸载完成后才会进入新的安装页面。","检测到已有 aibox / Basalt",MessageBoxButtons.YesNo,MessageBoxIcon.Information);
     if(choice!=DialogResult.Yes)return 1;
     try{
       UninstallExisting(null,false).GetAwaiter().GetResult();
       return 0;
-    }catch(Exception error){MessageBox.Show(error.Message+"\n请关闭旧版 Basalt 后重新打开安装包。","旧版 Basalt 未卸载",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
+    }catch(Exception error){MessageBox.Show(error.Message+"\n请关闭旧版 aibox / Basalt 后重新打开安装包。","旧版 aibox / Basalt 未卸载",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
   }
   public static bool WaitForPreviousRemoval(){
     for(int attempt=0;attempt<60;attempt++){
@@ -139,7 +139,7 @@ public static class CompactInstaller {
   public static void OpenPayload(bool verifyOnly){
     string self=Assembly.GetExecutingAssembly().Location;
     using(var file=new FileStream(self,FileMode.Open,FileAccess.Read,FileShare.Read)){
-      if(file.Length>900000000)throw new InvalidDataException("安装包超过 900 MB 硬性上限。");
+      if(file.Length>990000000)throw new InvalidDataException("安装包超过 990 MB 上限。");
       if(file.Length<56)throw new InvalidDataException("安装包缺少数据。");
       file.Seek(-56,SeekOrigin.End);var reader=new BinaryReader(file,Encoding.UTF8,true);
       long offset=reader.ReadInt64();string expected=BitConverter.ToString(reader.ReadBytes(32)).Replace("-","").ToLowerInvariant();string magic=Encoding.ASCII.GetString(reader.ReadBytes(16));
@@ -233,7 +233,7 @@ public static class CompactInstaller {
     var selected=new List<string>(ids);
     await PrepareResources(selected,core,progress);
     if(core){
-      progress(Json.Serialize(new{state="core",message="正在安装 Basalt 主程序…",path=root}));
+      progress(Json.Serialize(new{state="core",message="正在安装 aibox 主程序…",path=root}));
       Directory.CreateDirectory(root);
       using(var watcher=new FileSystemWatcher(root){IncludeSubdirectories=true,NotifyFilter=NotifyFilters.FileName}){
         long last=0;FileSystemEventHandler updated=(s,e)=>{long now=DateTime.UtcNow.Ticks;if(now-System.Threading.Interlocked.Read(ref last)<TimeSpan.TicksPerMillisecond*200)return;System.Threading.Interlocked.Exchange(ref last,now);progress(Json.Serialize(new{state="core",message="正在安装主程序文件",path=e.FullPath}));};
@@ -245,7 +245,9 @@ public static class CompactInstaller {
       const string uninstallKey=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Basalt";
       Registry.SetValue(uninstallKey,"UninstallString",Quote(uninstall));
       Registry.SetValue(uninstallKey,"QuietUninstallString",Quote(uninstall)+" /S");
-      Registry.SetValue(uninstallKey,"DisplayVersion","0.2.46");
+      Registry.SetValue(uninstallKey,"DisplayName","aibox");
+      Registry.SetValue(uninstallKey,"Publisher","aibox");
+      Registry.SetValue(uninstallKey,"DisplayVersion","0.2.47");
       Registry.SetValue(uninstallKey,"DisplayIcon",Path.Combine(root,"BasaltLauncher.exe"));
       BasaltLifecycle.RegisterFiles(root);
       BasaltLifecycle.ConfigureShortcuts(root,desktopShortcut,startMenuShortcut);
@@ -294,14 +296,14 @@ public static class CompactInstaller {
       if(inventory){Console.WriteLine(Json.Serialize(Inventory(root).GetAwaiter().GetResult()));return 0;}
       if(plan){var words=new List<string>(ScriptArgs("Install-SelectedComponents.ps1",root));words.Add("-Selected");words.Add(selected??"");words.Add("-PlanOnly");Console.WriteLine(Run("powershell.exe",words,null).GetAwaiter().GetResult());return 0;}
       if(silent){if(!componentsOnly&&HasExistingInstallation())UninstallExisting(text=>Note(text),true).GetAwaiter().GetResult();Install(root,(selected??"").Split(','),!componentsOnly,text=>Note(text)).GetAwaiter().GetResult();return 0;}
-      if(continueAfterUninstall&&!WaitForPreviousRemoval()){MessageBox.Show("旧版 Basalt 的卸载清理尚未完成，请关闭旧版程序后重试。","卸载未完成",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
+      if(continueAfterUninstall&&!WaitForPreviousRemoval()){MessageBox.Show("旧版 aibox / Basalt 的卸载清理尚未完成，请关闭旧版程序后重试。","卸载未完成",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
       if(!continueAfterUninstall&&String.IsNullOrWhiteSpace(selfTest)&&progressTest==null){int preparation=PrepareExistingInstallation();if(preparation!=0)return preparation==2?0:2;}
       using(var form=new CompactWizard(root)){
         if(selfTest!=null){form.SelfTest(selfTest);return 0;}
         if(progressTest!=null){form.ProgressSelfTest(progressTest);return 0;}
         Application.Run(form);return form.Success?0:2;
       }
-    }catch(Exception error){try{Note(error.ToString());}catch{}if(Array.IndexOf(args,"/S")<0&&Array.IndexOf(args,"--silent")<0&&Array.IndexOf(args,"--verify-only")<0)MessageBox.Show(error.Message+"\n日志："+Log,"Basalt 安装",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
+    }catch(Exception error){try{Note(error.ToString());}catch{}if(Array.IndexOf(args,"/S")<0&&Array.IndexOf(args,"--silent")<0&&Array.IndexOf(args,"--verify-only")<0)MessageBox.Show(error.Message+"\n日志："+Log,"aibox 安装",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
   }
 }
 
@@ -343,7 +345,7 @@ public sealed class ComponentListBox:ListBox {
 public sealed class CompactWizard:Form {
   Panel[] pages;TextBox folder,installPath;ComponentListBox toolChoices,engineChoices;CheckBox agreement,desktopShortcut,startMenuShortcut;Label detail,status,selectionSummary;ComponentChoice activeChoice;Button scan,next,back,cancel,browse;ProgressBar progress;bool loading,busy,testing;int page;public bool Success;
   public CompactWizard(string root){
-    Text="Basalt 0.2.46 安装";ClientSize=new Size(940,720);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;Font=new Font("Microsoft YaHei UI",9);BackColor=Color.FromArgb(247,249,250);Icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+    Text="aibox 0.2.47 安装";ClientSize=new Size(940,720);FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;Font=new Font("Microsoft YaHei UI",9);BackColor=Color.FromArgb(247,249,250);Icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
     pages=new Panel[3];for(int i=0;i<pages.Length;i++){pages[i]=new Panel(){Bounds=new Rectangle(0,0,940,646),Visible=false};pages[i].Controls.Add(new Label(){Text="01  许可说明     /     02  安装位置     /     03  可选组件",ForeColor=Color.FromArgb(100,119,128),Bounds=new Rectangle(30,73,690,24)});Controls.Add(pages[i]);}
     BuildDisclaimerPage();BuildFolderPage(root);BuildComponentsPage();
     back=new Button(){Text="上一步",Bounds=new Rectangle(576,666,100,36),Enabled=false};back.Click+=(s,e)=>SetPage(page-1);Controls.Add(back);
@@ -353,18 +355,18 @@ public sealed class CompactWizard:Form {
   }
   Label Heading(string text){return new Label(){Text=text,ForeColor=Color.FromArgb(27,48,56),Font=new Font(Font.FontFamily,21,FontStyle.Bold),Bounds=new Rectangle(28,22,720,42)};}
   void BuildDisclaimerPage(){
-    var panel=pages[0];panel.Controls.Add(Heading("安装 Basalt 0.2.46"));
+    var panel=pages[0];panel.Controls.Add(Heading("安装 aibox 0.2.47"));
     panel.Controls.Add(new Label(){Text="开源资源免责说明",Font=new Font(Font.FontFamily,12,FontStyle.Bold),Bounds=new Rectangle(30,104,820,28)});
-    panel.Controls.Add(new Label(){Text="Basalt 客户端基于开源项目，保留原作者版权与许可声明。\n可选第三方资源分别遵循其许可证；Seppia 使用 BUSL-1.1，含商业使用限制。\n安装前请查阅所选资源的许可证，模型权重另受各自许可约束。",Bounds=new Rectangle(30,145,815,120)});
+    panel.Controls.Add(new Label(){Text="aibox 客户端基于开源项目，保留原作者版权与许可声明。\n可选第三方资源分别遵循其许可证；Seppia 使用 BUSL-1.1，含商业使用限制。\n安装前请查阅所选资源的许可证，模型权重另受各自许可约束。",Bounds=new Rectangle(30,145,815,120)});
     agreement=new CheckBox(){Text="我已阅读并同意上述开源资源免责说明",Bounds=new Rectangle(30,285,500,28),AutoSize=true};agreement.CheckedChanged+=(s,e)=>{if(page==0&&next!=null)next.Enabled=agreement.Checked;};panel.Controls.Add(agreement);
     panel.Controls.Add(new Label(){Text="点击“下一步”继续选择安装位置。",ForeColor=Color.FromArgb(66,83,94),Bounds=new Rectangle(30,350,700,25)});
   }
   void BuildFolderPage(string root){
     var panel=pages[1];panel.Controls.Add(Heading("选择安装位置"));
-    panel.Controls.Add(new Label(){Text="请选择 Basalt 的软件安装目录。主程序和包内组件会安装到这里。",Bounds=new Rectangle(30,104,815,28)});
+    panel.Controls.Add(new Label(){Text="请选择 aibox 的软件安装目录。主程序和包内组件会安装到这里。",Bounds=new Rectangle(30,104,815,28)});
     panel.Controls.Add(new Label(){Text="软件安装目录",Bounds=new Rectangle(30,165,180,24)});
     folder=new TextBox(){Text=root,Bounds=new Rectangle(30,195,615,28),Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right};panel.Controls.Add(folder);
-    browse=new Button(){Text="选择文件夹",Bounds=new Rectangle(655,193,110,31)};browse.Click+=(s,e)=>{using(var dialog=new FolderBrowserDialog(){SelectedPath=folder.Text,Description="选择 Basalt 安装目录"})if(dialog.ShowDialog(this)==DialogResult.OK)folder.Text=dialog.SelectedPath;};panel.Controls.Add(browse);
+    browse=new Button(){Text="选择文件夹",Bounds=new Rectangle(655,193,110,31)};browse.Click+=(s,e)=>{using(var dialog=new FolderBrowserDialog(){SelectedPath=folder.Text,Description="选择 aibox 安装目录"})if(dialog.ShowDialog(this)==DialogResult.OK)folder.Text=dialog.SelectedPath;};panel.Controls.Add(browse);
     panel.Controls.Add(new Label(){Text="安装位置可以选择其他磁盘。模型和聊天记录的位置可在软件中单独设置。",ForeColor=Color.FromArgb(66,83,94),Bounds=new Rectangle(30,255,815,25)});
     desktopShortcut=new CheckBox(){Text="创建桌面快捷方式",Checked=true,Bounds=new Rectangle(30,316,300,28)};panel.Controls.Add(desktopShortcut);
     startMenuShortcut=new CheckBox(){Text="创建开始菜单快捷方式",Checked=true,Bounds=new Rectangle(30,351,350,28)};panel.Controls.Add(startMenuShortcut);

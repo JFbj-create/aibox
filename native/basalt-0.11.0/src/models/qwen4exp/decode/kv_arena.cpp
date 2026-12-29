@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/kv_arena.cpp - the elastic KV pools.  Read the header first.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/kv_placement.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"   // only what the layout rounds to: the ranges are core::ElasticArray
 
@@ -9,10 +10,18 @@
 #include <algorithm>
 #include <cstdint>
 #include <utility>
+#include <unordered_set>
+#include <mutex>
 
 namespace basalt::core {
 
 namespace {
+std::mutex device_arrays_mutex;
+std::unordered_set<const ElasticArray*> device_arrays;
+bool device_only(const ElasticArray* p) {
+    const std::lock_guard<std::mutex> lock(device_arrays_mutex);
+    return device_arrays.find(p) != device_arrays.end();
+}
 // the cards' reservoirs by device (set while a start makes its sessions, on its one thread)
 std::vector<KvReservoir*>& card_reservoirs() {
     static std::vector<KvReservoir*> by_device;
@@ -111,10 +120,27 @@ bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint
 
 void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
+    set_device_only(i);
+}
+
+void KvArena::set_device_only(size_t i) {
+    if (i >= arrays_.size()) return;
+    const std::lock_guard<std::mutex> lock(device_arrays_mutex);
+    device_arrays.insert(arrays_[i].range.get());
+}
+
+uint64_t KvArena::device_growth(int64_t cells) const {
+    uint64_t bytes = 0;
+    for (const Array& a : arrays_) if (device_only(a.range.get())) bytes += a.range->growth(need(a, cells));
+    return bytes;
 }
 
 void KvArena::close() {
     if (!arrays_.empty()) cudaDeviceSynchronize();
+    {
+        const std::lock_guard<std::mutex> lock(device_arrays_mutex);
+        for (const Array& a : arrays_) device_arrays.erase(a.range.get());
+    }
     arrays_.clear();   // each range gives its backing back (to the reservoir, the pages it took from it)
     cells_ = 0;
     pages_ = 0;
@@ -157,6 +183,21 @@ uint64_t KvArena::bytes_for(int64_t cells) const {
     return b;
 }
 
+uint64_t KvArena::host_bytes() const {
+    uint64_t b = 0;
+    for (const Array& a : arrays_) b += a.range->host_bytes();
+    return b;
+}
+
+uint64_t KvArena::promote(uint64_t budget, std::string& err) {
+    uint64_t moved = 0;
+    for (Array& a : arrays_) {
+        moved += a.range->promote(budget - moved, err);
+        if (!err.empty() || moved == budget) break;
+    }
+    return moved;
+}
+
 uint64_t KvArena::grow_bytes(int64_t cells) const {
     if (flat_) return 0;   // already backed
     uint64_t b = 0;
@@ -164,20 +205,75 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
     return b;
 }
 
-bool KvArena::map(int64_t cells, std::string& err) {
-    bool any = false;
+uint64_t KvArena::demote(uint64_t budget, uint64_t host_reserve, std::string& err) {
+    uint64_t moved = 0;
     for (Array& a : arrays_) {
+        if (device_only(a.range.get())) continue;
+        moved += a.range->demote(budget - moved, host_reserve, err);
+        if (!err.empty() || moved >= budget) break;
+    }
+    return moved;
+}
+
+bool KvArena::map(int64_t cells, std::string& err) { return map_impl(cells, err, nullptr, 0); }
+
+bool KvArena::map_tiered(int64_t cells, std::string& err, uint64_t& gpu_budget, uint64_t host_reserve) {
+    return map_impl(cells, err, &gpu_budget, host_reserve);
+}
+
+bool KvArena::map_impl(int64_t cells, std::string& err, uint64_t* gpu_budget, uint64_t host_reserve) {
+    bool any = false;
+    std::vector<Array*> ordered;
+    for (Array& a : arrays_) if (!gpu_budget || device_only(a.range.get())) ordered.push_back(&a);
+    if (gpu_budget) for (Array& a : arrays_) if (!device_only(a.range.get())) ordered.push_back(&a);
+    uint64_t flexible = 0;
+    if (gpu_budget) for (const Array& a : arrays_) if (!device_only(a.range.get())) flexible += a.range->growth(need(a, cells));
+    for (Array* array : ordered) {
+        Array& a = *array;
         const uint64_t want = need(a, cells);
+        const uint64_t own_flexible = !device_only(a.range.get()) ? a.range->growth(want) : 0;
+        uint64_t array_budget = gpu_budget && own_flexible ? kv_device_share(*gpu_budget, 0, 0, own_flexible, flexible, gran_) :
+                                gpu_budget ? *gpu_budget : 0;
         for (uint64_t at = a.mapped(); at < want; at = a.mapped()) {
             // this mapping ends at the first grid line past `at`; lines finer than a page are a page apart
             uint64_t end = want;
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
-            for (int64_t c = step; c > 0 && c < max_cells(); c += step)
-                if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
+            if (step > 0 && step < max_cells()) {
+                // Each successive extent starts farther along the same monotone, page-rounded grid.
+                int64_t lo = 1, hi = (max_cells() - 1) / step;
+                while (lo <= hi) {
+                    const int64_t mid = lo + (hi - lo) / 2;
+                    const uint64_t boundary = need(a, mid * step);
+                    if (boundary > at) { end = std::min(end, boundary); hi = mid - 1; }
+                    else lo = mid + 1;
+                }
+            }
             uint8_t* const base = a.range->data();
             // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here)
             std::string why;
-            if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
+            bool backed = flat_;
+            if (!flat_) {
+                if (!gpu_budget) backed = a.range->ensure(end, 0, why, nullptr, reservoir_);
+                else {
+                    if (device_only(a.range.get()) && end - at > *gpu_budget) {
+                        recount(); err = "not enough GPU backing for the KV indexer tables"; return false;
+                    }
+                    const uint64_t device_end = std::min(end, at + std::min(*gpu_budget, array_budget) / gran_ * gran_);
+                    const uint64_t before = a.range->backed();
+                    if (device_end > at && !a.range->ensure(device_end, 0, why, nullptr, reservoir_)) {
+                        if (!a.range->out_of_memory()) { recount(); err = why; return false; }
+                    }
+                    const uint64_t used = a.range->backed() - before;
+                    *gpu_budget -= std::min(*gpu_budget, used);
+                    array_budget -= std::min(array_budget, used);
+                    if (device_only(a.range.get()) && a.range->backed() < end) {
+                        recount(); err = "not enough GPU backing for the KV indexer tables"; return false;
+                    }
+                    backed = a.range->backed() >= end || a.range->ensure_host(end, host_reserve, why);
+                }
+            }
+            if (!backed) {
+                if (gpu_budget && a.range->usable()) a.range->trim(at, reservoir_);
                 (void) cudaGetLastError();
                 recount();
                 if (!a.range->out_of_memory()) {
@@ -186,7 +282,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 }
                 size_t fb = 0, tb = 0;
                 (void) basalt::core::gpu_mem_info(&fb, &tb);
-                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
+                err = gpu_budget ? why : std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
                       std::to_string((end - at) >> 20) + " MiB wanted)";
                 return false;
             }
@@ -200,6 +296,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
             }
             any = true;
         }
+        if (gpu_budget) flexible -= own_flexible;
     }
     recount();
     // the zeroing is ordered before work on any stream that follows
@@ -241,7 +338,9 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
     for (const Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         // the same walk as `unmap`: from the back, while a mapping starts at or above the cut
-        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
+        size_t keep = a.extents.size();
+        while (keep > 0 && a.extents[keep - 1].off >= want) --keep;
+        if (keep < a.extents.size()) b += a.range->device_reclaimable(a.extents[keep].off);
     }
     return b;
 }

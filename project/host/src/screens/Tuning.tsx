@@ -52,7 +52,7 @@ function BasaltTuneScreen() {
                 <div className="row">{supportsAutoTune(engine) ? <Btn variant="primary" icon="gauge" disabled={!model.ready || !engine} onClick={() => setOpen(true)}>开始调优</Btn> : <span className="small muted">{engine ? '此引擎暂未验证自动调优，请在模型页面加载使用。' : '安装兼容引擎后可查看调优选项。'}</span>}<span className="small muted">当前：{model.name} · {engineRow?.name ?? engine} · {(context ?? model.max_context).toLocaleString()} 词元</span></div>
             </> : <p className="small muted">模型库为空，请先添加模型。</p>}
         </section>
-        {model && supportsAutoTune(engine) ? <BasaltTune open={open} onClose={() => setOpen(false)} model={model.id} engine={engine} modelName={model.name} engineName={engineRow?.name || engine} context={context ?? model.max_context} gpuLayers={layers ?? model.gpuLayers ?? engineRow?.config.gpuLayers ?? 'auto'} /> : null}
+        {model && supportsAutoTune(engine) ? <BasaltTune defaultKvBits={model.autotune_kv_min_bits ?? (model.kv === 'nvfp4' ? 4 : 8)} open={open} onClose={() => setOpen(false)} model={model.id} engine={engine} modelName={model.name} engineName={engineRow?.name || engine} context={context ?? model.max_context} gpuLayers={layers ?? model.gpuLayers ?? engineRow?.config.gpuLayers ?? 'auto'} /> : null}
     </div></Screen>;
 }
 function LegacyTuningScreen() {

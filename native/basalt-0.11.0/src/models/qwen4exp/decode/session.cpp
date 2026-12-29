@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/kv_placement.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include <algorithm>
 
@@ -16,6 +17,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -299,9 +301,94 @@ uint64_t session_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64
 uint64_t session_kv_mapped_bytes(const SessionState& s) {
     uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->mapped_bytes();
-    for (const KvArena* a : s.kv_extra) b += a->mapped_bytes();
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->mapped_bytes() - a->host_bytes();
+    for (const KvArena* a : s.kv_extra) b += a->mapped_bytes() - a->host_bytes();
     return b;
+}
+
+uint64_t session_kv_host_bytes(const SessionState& s) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->host_bytes();
+    for (const KvArena* a : s.kv_extra) b += a->host_bytes();
+    return b;
+}
+
+uint64_t session_kv_device_growth(const SessionState& s, int64_t cells) {
+    uint64_t bytes = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) bytes += a->device_growth(cells);
+    for (const KvArena* a : s.kv_extra) bytes += a->device_growth(cells);
+    return bytes;
+}
+
+bool session_kv_map_tiered(SessionState& s, int64_t cells, uint64_t gpu_budget, uint64_t host_reserve, std::string& err) {
+    const uint64_t growth = session_kv_grow_bytes(s, cells);
+    const uint64_t ram = growth > gpu_budget ? growth - gpu_budget : 0;
+    const uint64_t available = basalt::platform::available_memory();
+    if (ram > 0 && (host_reserve > available || ram > available - host_reserve)) {
+        err = "not enough physical RAM for new KV pages above the system reserve";
+        return false;
+    }
+    std::vector<std::pair<KvArena*, int64_t>> prior;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) prior.emplace_back(a, a->cells());
+    for (KvArena* a : s.kv_extra) prior.emplace_back(a, a->cells());
+    uint64_t required_gpu = 0;
+    for (const auto& [a, before] : prior) { (void) before; required_gpu += a->device_growth(cells); }
+    if (required_gpu > gpu_budget) {
+        err = "not enough GPU backing for the KV indexer tables: " + std::to_string(required_gpu >> 20) +
+              " MiB required, " + std::to_string(gpu_budget >> 20) + " MiB available";
+        return false;
+    }
+    uint64_t flexible = growth - required_gpu;
+    for (const auto& [a, before] : prior) {
+        (void) before;
+        const uint64_t own = a->device_growth(cells);
+        const uint64_t own_flexible = a->grow_bytes(cells) - own;
+        uint64_t available_gpu = kv_device_share(gpu_budget, required_gpu, own, own_flexible, flexible, a->granularity());
+        const uint64_t before_gpu = available_gpu;
+        const bool mapped = a->map_tiered(cells, err, available_gpu, host_reserve);
+        gpu_budget -= before_gpu - available_gpu;
+        required_gpu -= own;
+        flexible -= own_flexible;
+        if (mapped) continue;
+        // A refused grow must not strand RAM pages belonging to a prompt that never ran.
+        for (const auto& [arena, old_cells] : prior) {
+            std::string why;
+            if (!arena->unmap(old_cells, why)) err += "; restoring the previous KV backing failed: " + why;
+        }
+        return false;
+    }
+    return true;
+}
+
+uint64_t session_kv_promote(SessionState& s, uint64_t budget, std::string& err) {
+    uint64_t moved = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) {
+            moved += a->promote(budget - moved, err);
+            if (!err.empty() || moved == budget) return moved;
+        }
+    for (KvArena* a : s.kv_extra) {
+        moved += a->promote(budget - moved, err);
+        if (!err.empty() || moved == budget) break;
+    }
+    return moved;
+}
+
+uint64_t session_kv_demote(SessionState& s, uint64_t budget, uint64_t host_reserve, std::string& err) {
+    uint64_t moved = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) {
+            moved += a->demote(budget - moved, host_reserve, err);
+            if (!err.empty() || moved >= budget) return moved;
+        }
+    for (KvArena* a : s.kv_extra) {
+        moved += a->demote(budget - moved, host_reserve, err);
+        if (!err.empty() || moved >= budget) break;
+    }
+    return moved;
 }
 
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {

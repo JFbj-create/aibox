@@ -19,18 +19,20 @@ const budget = (engine: string, depth: Depth) => depth === 'extreme'
   ? (['llama.cpp', 'ollama'].includes(engine) ? 64 : isBasaltFamily(engine) || engine === 'strata' ? 48 : 32)
   : (['llama.cpp', 'ollama'].includes(engine) ? 20 : 15);
 
-export function BasaltTune({ open, onClose, model, engine, context, gpuLayers, modelName = model, engineName = engine, options = {}, vision }: {
-  open: boolean; onClose: () => void; model: string; engine: string; context: number; gpuLayers: number | 'auto';
+export function BasaltTune({ defaultKvBits = 8, open, onClose, model, engine, context, gpuLayers, modelName = model, engineName = engine, options = {}, vision }: {
+  defaultKvBits?: 4 | 8; open: boolean; onClose: () => void; model: string; engine: string; context: number; gpuLayers: number | 'auto';
   modelName?: string; engineName?: string; options?: Record<string, string | number | boolean>; vision?: boolean;
 }) {
   const native = useNative();
+  const [kvMinimumBits, setKvMinimumBits] = useState(defaultKvBits);
+  useEffect(() => { setKvMinimumBits(defaultKvBits); }, [model, engine, defaultKvBits, open]);
   const [selectedDepth, setSelectedDepth] = useState<Depth>('normal');
   const [jobId, setJobId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [stageFloor, setStageFloor] = useState({ jobId: '', step: 1 });
   const running = native?.jobs.find(item => item.kind === 'autotune' && item.model === model && item.state === 'running');
-  const job = (native?.jobs.find(item => item.id === jobId) ?? running) as (NativeJob & { tuningDepth?: Depth; canResume?: boolean }) | undefined;
+  const job = (native?.jobs.find(item => item.id === jobId) ?? running) as (NativeJob & { kvMinimumBits?: number; tuningDepth?: Depth; canResume?: boolean }) | undefined;
   const result = job?.state === 'done' ? job.result as TuneResult | null : null;
   const progress = (job?.progress ?? {}) as { step?: number; text?: string; candidate?: number; candidates?: number; current?: string; results?: { measurement?: TuneMeasurement; error?: string }[] };
   useEffect(() => {
@@ -45,13 +47,13 @@ export function BasaltTune({ open, onClose, model, engine, context, gpuLayers, m
   useEffect(() => { setSelectedDepth('normal'); setJobId(''); setError(''); }, [model, engine]);
   const activeStep = Math.max(0, Math.min(4, (stageFloor.jobId === job?.id ? stageFloor.step : Number(progress.step) || 1) - 1));
   const ratio = progress.candidates ? Math.min(1, (progress.candidate ?? 0) / progress.candidates) : 0;
-  const retryFrom = job?.state === 'error' && job.canResume && job.tuningDepth === selectedDepth ? job.id : undefined;
+  const retryFrom = job?.state === 'error' && job.canResume && job.tuningDepth === selectedDepth && (!isBasaltFamily(engine) || job.kvMinimumBits === kvMinimumBits) ? job.id : undefined;
   async function start() {
     if (!supportsAutoTune(engine)) return;
     setBusy(true); setError('');
     try {
       const started = await nativeAction<NativeJob>('operations', { kind: 'autotune', args: {
-        ...options, model, engine, context, gpuLayers, tuningDepth: selectedDepth,
+        ...options, model, engine, context, gpuLayers, tuningDepth: selectedDepth, ...(isBasaltFamily(engine) ? { kvMinimumBits } : {}),
         ...(vision === undefined ? {} : { vision: vision ? 'yes' : 'no' }), ...(retryFrom ? { resumeFrom: retryFrom } : {}),
       } });
       setJobId(started.id);
@@ -122,8 +124,12 @@ export function BasaltTune({ open, onClose, model, engine, context, gpuLayers, m
     {error || job?.state === 'error' ? <ErrorNotice message={error || job?.error || '调优失败，请检查引擎日志'}/> : null}
     <div className="basalt-tune-heading"><Icon name="gauge" size={26}/><div>
       <h3 className="h3">选择调优方式</h3>
-      <p className="small muted">按当前电脑、模型和引擎实测预填充与输出速度。测试期间暂时卸载模型；保持所选上下文，KV 缓存精度至少 8 位。</p>
+      <p className="small muted">按当前电脑、模型和引擎实测预填充与输出速度。测试期间暂时卸载模型；保持所选上下文。{!isBasaltFamily(engine) && 'KV 缓存精度至少 8 位。'}</p>
     </div></div>
+    {isBasaltFamily(engine) && <label className="small">KV 缓存精度下限　<select value={kvMinimumBits} disabled={busy}
+      onChange={event => setKvMinimumBits(event.target.value === '4' ? 4 : 8)}>
+      <option value={8}>INT8（8 位）</option><option value={4}>NVFP4（4 位）</option>
+    </select></label>}
     <div className="basalt-tune-modes" role="radiogroup" aria-label="选择调优方式">
       {([{ value: 'normal', title: '快速调优', detail: `最多 ${budget(engine, 'normal')} 组，优先测试常用参数；小幅提速经复测确认后即可保存。`, icon: 'bolt' },
         { value: 'extreme', title: '深度调优', detail: `最多 ${budget(engine, 'extreme')} 组，扩大参数范围、组合细搜并增加重复测试，尽力寻找更快档位。`, icon: 'gauge' }] as const).map(mode =>

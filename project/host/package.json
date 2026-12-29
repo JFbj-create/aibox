@@ -1,9 +1,9 @@
 {
   "name": "strata",
   "private": true,
-  "version": "0.2.46",
+  "version": "0.2.47",
   "type": "module",
-  "description": "Basalt desktop client based on Strata, powered by the Basalt inference engine.",
+  "description": "aibox desktop client based on Strata, powered by the Basalt inference engine.",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:web": "vite",

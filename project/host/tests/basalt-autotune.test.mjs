@@ -14,6 +14,36 @@ function candidates(engine, modelPatch = {}) {
   return tuningCandidates({ id: 'm', format: 'gguf', max_context: 32768, engine, ...modelPatch }, {}, manager, () => engine, value => value);
 }
 
+test('Qwen streaming trials use valid resident floors and test CPU/GPU prefill division within the existing budget',()=>{
+ const model={id:'m',format:'basalt',architecture:'qwen4exp',max_context:262144,engine:'basalt',kv:'int8'};
+ const manager={state:()=>({defaultEngine:'basalt'}),config:()=>({})};
+ const rows=tuningCandidates(model,{tuningDepth:'extreme'},manager,()=> 'basalt');
+ assert.equal(rows.length,candidateCount('basalt','extreme'));
+ assert.ok(rows.every(row=>row.context===262144));
+ assert.ok(rows.every(row=>!row.values.kv_resident||row.values.kv_resident>=20480));
+ assert.ok(rows.some(row=>row.values.kv_resident===20480));
+ assert.ok(rows.some(row=>row.values.prefill_cpu_share===0));
+ assert.ok(rows.some(row=>row.values.pool_workers>0));
+ for(const row of rows){
+  const args=buildBasaltArgs(model,row,18501);
+  if(row.values.prefill_cpu_share!==undefined)assert.equal(args[args.indexOf('--prefill-cpu-share')+1],String(row.values.prefill_cpu_share));
+ }
+});
+
+test('NVFP4 tuning requires explicit per-model permission and never changes model weights',()=>{
+ const manager={state:()=>({defaultEngine:'basalt'}),config:()=>({})};
+ const model={id:'m',format:'basalt',architecture:'qwen4exp',max_context:131072,engine:'basalt',kv:'nvfp4'};
+ const normal=tuningCandidates(model,{},manager,()=> 'basalt');
+ assert.ok(normal.every(row=>['int8','fp16'].includes(row.values.kv)));
+ const permitted=tuningCandidates({...model,autotune_kv_min_bits:4},{},manager,()=> 'basalt');
+ assert.equal(permitted[0].values.kv,'nvfp4');
+ assert.equal(permitted[0].label,'当前设置');
+ assert.ok(permitted.some(row=>row.values.kv==='int8'));
+ assert.ok(permitted.every(row=>row.context===131072));
+ assert.equal(model.kv,'nvfp4');
+ assert.equal(candidateKey({engine:'basalt',values:{spec:0}}),candidateKey({engine:'basalt',values:{spec:1}}));
+});
+
 test('Basalt GPU branches share the native tuning axes and retain separate engine identities', () => {
   for (const engine of ['amperite', 'basalt-ada']) {
     const rows = candidates(engine, { format: 'basalt', kv: 'int8', max_context: 131072 });
@@ -291,4 +321,15 @@ test('Basalt reads actual embedded draft modes and excludes zero expert memory',
     assert.ok(list.every(item => item.values.checkpoint_pool_mib >= 128));
     assert.ok(list.slice(0, 12).some(item => Number(item.values.prefill) >= 1024), 'broad prefill choices must appear early');
   } finally { rmSync(folder, { recursive: true, force: true }); }
+});
+
+test('per-run precision limit reaches the actual candidate, paired timing tolerates shared drift', () => {
+  const model = { id:'m', engine:'basalt', kv:'int8', max_context:1048576 };
+  const manager = { config:()=>({}) };
+  const list = tuningCandidates(model, { kv:'int8', kvMinimumBits:4 }, manager);
+  assert.ok(list.some(c => c.values.kv === 'nvfp4' && !('kv' in c) && !('kvMinimumBits' in c)));
+  assert.throws(() => tuningCandidates(model, { kvMinimumBits:2 }, manager));
+  const a = medianMeasurement([80,120].map(prefillTps => ({profile:0, prefillTps, outputTps:20})));
+  const b = medianMeasurement(a.samples.map(x=>({...x, prefillTps:x.prefillTps*1.12, outputTps:21})));
+  assert.equal(comparisonDecision(b,a).accepted,true);
 });
