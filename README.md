@@ -29,13 +29,4 @@ aibox 是基于 Strata v0.2.34 MIT 源码开发的 Windows 本地 AI 工作台�
 
 增加 `native/swiftfetch`，保留本地下载引擎的现有 Rust 源码与许可。`project/host/package-lock.json`、`project/desktop/package-lock.json`、原生 Cargo 锁文件及已有第三方校验清单保留。
 
-## 本机目录
 
-- `G:/balast/源码`：本次可上传的干净源码及 Git 工作区。
-- `G:/balast/work/project`：原开发与构建环境，迁移时清理可重新生成的 target、node_modules 和 Python 缓存。
-- `G:/balast/发布`：安装包与本次源码压缩包。
-- `G:/balast/文档`：交付说明与验收文件。
-- `G:/balast/历史归档`：旧版本与历史源码备份。
-- `G:/vd`：从 F 盘完整迁移的独立 VortexDL 目录，不属于本 aibox 仓库。
-
-本机旧路径保留目录联接以兼容已有脚本，实际数据位于 G 盘。下载运行库或模型、配置引擎和制作安装包仍需要对应的运行组件；纯源码归档不包含它们。
