@@ -26,12 +26,13 @@ import { basaltKvFloor, basaltKvCapacity, basaltKvPlacement, isKvMemoryFailure, 
 import { isBasaltFamily, engineHardwareIssue, kvCapability } from './basalt-engine-catalog.mjs';
 import { optionalEngineLauncher } from './basalt-optional-engines.mjs';
 import { planBasaltKvPlacement } from './basalt-kv-placement.mjs';
-import { createBasaltLaunchAdapter, createServerCapabilities } from './basalt-launch-compat.mjs';
+import { createBasaltLaunchAdapter, createServerCapabilities, applyBasaltLaunchValues } from './basalt-launch-compat.mjs';
 
 const read = (file, fallback = {}) => { try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return fallback; } };
 const DEFAULT_CONTEXT = 131072;
 const defaults = { port: 8080, gpu: '0', kv: 'nvfp4', kv_pool: 16384, max_context: DEFAULT_CONTEXT, max_running: 2, spec: 8, drafter: 'auto', prefill: 'auto', resident_budget_gib: 14, checkpoint_pool_mib: 256, ple_row_cache: 131072, vram_reserve_mib: 512, ram_reserve_mib: 0, reasoning_effort: 'high', answer_room: 'auto', vision_default: true, vision_mode: 'dynamic', conversation_cache_mib: 2048, conversation_cache_slots: 6, conversation_cache_disk_mib: 16384, conversation_cache_min_free_mib: 2560, conversation_cache_disk_min_tokens: 8192, drafting_default: true };
-const fieldMap = { effort: 'reasoning_effort', parallel: 'max_running', vram_reserve_mib: 'vram_reserve_mib', kv_resident: 'kv_resident', drafting: 'drafter', q4_mtp: 'drafter', prefill_cpu_share: 'prefill_cpu_share', pool_workers: 'pool_workers', pool_affinity: 'pool_affinity', mtp_window: 'mtp_window', ple_inflight: 'ple_inflight', adapt_swaps: 'adapt_swaps' };
+const additionalFlags = { expert_cache: '--expert-cache', ple_io: '--ple-io', adapt_every: '--adapt-every', conversation_cache_mib: '--conversation-cache-mib', conversation_cache_slots: '--conversation-cache-slots', conversation_cache_min_free_mib: '--conversation-cache-min-free-mib', conversation_cache_disk_mib: '--conversation-cache-disk-mib', conversation_cache_disk_min_tokens: '--conversation-cache-disk-min-tokens', conversation_cache_page_lock: '--conversation-cache-page-lock', conversation_cache_eviction: '--conversation-cache-eviction', conversation_cache_park_mode: '--conversation-cache-park-mode', conversation_cache_min_tokens: '--conversation-cache-min-tokens', conversation_idle_seconds: '--conversation-idle-seconds' };
+const fieldMap = { ...Object.fromEntries(Object.keys(additionalFlags).map(key => [key, key])), effort: 'reasoning_effort', parallel: 'max_running', vram_reserve_mib: 'vram_reserve_mib', kv_resident: 'kv_resident', drafting: 'drafter', q4_mtp: 'drafter', prefill_cpu_share: 'prefill_cpu_share', pool_workers: 'pool_workers', pool_affinity: 'pool_affinity', mtp_window: 'mtp_window', ple_inflight: 'ple_inflight', adapt_swaps: 'adapt_swaps' };
 const launchFlags = { prefill: '--prefill', spec: '--spec', drafting: '--drafter', q4_mtp: '--drafter', ple_row_cache: '--ple-row-cache', adapt_every: '--adapt-every', prefill_cpu_share: '--prefill-cpu-share', pool_workers: '--pool-workers', pool_affinity: '--pool-affinity', mtp_window: '--mtp-window', ple_inflight: '--ple-inflight', adapt_swaps: '--adapt-swaps', kv_resident: '--kv-resident', resident_budget_gib: '--resident-budget-gib', checkpoint_pool_mib: '--checkpoint-pool-mib', vram_reserve_mib: '--vram-reserve-mib', ram_reserve_mib: '--ram-reserve-mib' };
 export function requestedBasaltFlags(model, options) {
   const tuned = model.autotune?.[options.engine ?? model.engine ?? 'basalt']?.values ?? {};
@@ -45,13 +46,14 @@ export function requestedBasaltFlags(model, options) {
       && ['mtp', 'dmtp', 'dflash2'].includes(drafting) && !model.draftModes.includes(drafting)) {
     throw new Error(`此模型没有可用的 ${drafting} 草稿权重，请选择模型实际支持的草稿模式。`);
   }
+  for (const key of keys) if (additionalFlags[key]) flags.add(additionalFlags[key]);
   return [...flags];
 }
 const extraFields = [
   { id: 'prefill', label: '提示词预填充批量', group: 'Serving', type: 'string', hint: '填写 auto 自动分配，或 128 到 1048576 的整数。' },
   { id: 'max_context', label: '上下文长度', group: 'GPU & memory', type: 'number', min: 1024, max: 1048576, hint: '每次加载模型时分配的上下文容量。更长的上下文需要更多内存。' },
-  { id: 'kv', label: '上下文缓存精度', group: 'GPU & memory', type: 'enum', choices: ['nvfp4', 'int8', 'fp16'], hint: '传递给 Basalt 的 --kv 参数，实际可用格式由模型与引擎决定。' },
-  { id: 'kv_pool', label: '共享上下文缓存保底词元数', group: 'GPU & memory', type: 'number', min: 1024, max: 1048576, hint: '启动时为所有对话共享的 KV 缓存保留空间；这是显存保底，不会降低所选上下文长度。' },
+  { id: 'kv', label: '上下文缓存精度', group: 'GPU & memory', type: 'enum', choices: ['nvfp4', 'fp8', 'int8', 'fp16', 'f32', 'k8v5'], hint: '按当前模型与引擎显示支持的格式；普通加载遇到旧配置不兼容时自动选择不降低精度的可用格式，实际值写入启动日志。' },
+  { id: 'kv_pool', label: '共享上下文缓存保底词元数', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '0 使用引擎原生动态池；正值指定启动保底，部分架构不支持固定保底。此值不改变所选上下文长度。' },
   { id: 'resident_budget_gib', label: '内存专家缓存（GiB）', group: 'GPU & memory', type: 'number', min: 0, max: 1024, hint: '为专家缓存设置的内存预算。请为系统和其他应用保留足够内存。' },
   { id: 'spec', label: '推测解码词元数', group: 'Serving', type: 'number', min: 0, max: 64, hint: '每步尝试预测的词元数，设为 0 时停用。速度取决于模型和设备。' },
   { id: 'prefill_cpu_share', label: '预填充 CPU 分担比例', group: 'Serving', type: 'number', min: 0, max: 1, hint: '0 表示由 GPU 计算流式专家，1 表示全部交给 CPU。留空使用引擎默认值。' },
@@ -63,6 +65,19 @@ const extraFields = [
   { id: 'kv_resident', label: '显存 KV 驻留词元数', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '0 自动调度：优先显存，长上下文容量不足时验证内存分层；正值指定流式 KV 驻留窗口。Qwen 专家架构至少需要 20480，具体下限由引擎检查。' },
   { id: 'ram_reserve_mib', label: '系统内存预留（MiB）', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '为系统和缓存增长保留内存。0 会关闭原生内存保护，可能导致换页变慢。' },
   { id: 'checkpoint_pool_mib', label: '对话检查点预算（MiB）', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '用于复用已读取的对话状态；过小可能无法保存检查点，过大会挤占专家缓存。' },
+  { id: 'expert_cache', label: '显存专家缓存槽数', group: 'GPU & memory', type: 'number', min: 0, max: 1048576, hint: '留空使用引擎默认，0 不保留专家缓存；手动增加会占用 KV、预填充和视觉组件所需显存。' },
+  { id: 'ple_io', label: 'PLE 词嵌入表读取方式', group: 'Serving', type: 'enum', choices: ['direct', 'ram'], hint: 'direct 从磁盘直接读取；ram 将词嵌入表放入内存，需要足够可用内存。' },
+  { id: 'adapt_every', label: '专家缓存调整间隔（解码轮次）', group: 'Serving', type: 'number', min: 0, max: 1048576, hint: '每隔指定解码轮次调整专家热度，0 停止自适应交换；更频繁的交换会增加传输开销。' },
+  { id: 'conversation_cache_mib', label: '对话内存缓存预算（MiB）', group: 'Conversation cache', type: 'number', min: 0, max: 1048576, hint: '保存空闲对话状态，减少切换对话后的重复预填充；0 关闭此缓存。' },
+  { id: 'conversation_cache_slots', label: '可缓存的对话数', group: 'Conversation cache', type: 'number', min: 0, max: 1024, hint: '缓存对话数量上限，与同时生成的请求数分别设置。' },
+  { id: 'conversation_cache_min_free_mib', label: '对话缓存内存预留（MiB）', group: 'Conversation cache', type: 'number', min: 0, max: 1048576, hint: '系统可用内存低于此值时限制缓存增长。' },
+  { id: 'conversation_cache_disk_mib', label: '对话磁盘缓存预算（MiB）', group: 'Conversation cache', type: 'number', min: 0, max: 4194304, hint: '空闲对话的磁盘后备容量；0 关闭磁盘缓存。' },
+  { id: 'conversation_cache_disk_min_tokens', label: '写入磁盘缓存的最少词元数', group: 'Conversation cache', type: 'number', min: 0, max: 1048576, hint: '只将达到此长度的对话写入磁盘缓存，减少短对话写盘。' },
+  { id: 'conversation_cache_page_lock', label: '锁定对话缓存内存', group: 'Conversation cache', type: 'enum', choices: ['on', 'off'], hint: 'on 尝试锁页以减少系统换页；可用内存有限时可关闭。' },
+  { id: 'conversation_cache_eviction', label: '对话缓存淘汰策略', group: 'Conversation cache', type: 'enum', choices: ['lru', 'value'], hint: 'lru 优先淘汰最久未使用的对话；value 由引擎按缓存价值选择。' },
+  { id: 'conversation_cache_park_mode', label: '空闲对话保存方式', group: 'Conversation cache', type: 'enum', choices: ['auto', 'stream', 'image'], hint: '默认自动选择；stream 使用流式保存，image 保存状态镜像。' },
+  { id: 'conversation_cache_min_tokens', label: '进入内存缓存的最少词元数', group: 'Conversation cache', type: 'number', min: 0, max: 1048576, hint: '达到此长度的空闲对话才进入缓存，0 不限制。' },
+  { id: 'conversation_idle_seconds', label: '对话空闲保存等待（秒）', group: 'Conversation cache', type: 'number', min: 0, max: 86400, hint: '达到空闲时间后允许引擎保存对话并释放显存；具体行为由所选引擎实现。' },
 ];
 export function buildBasaltArgs(model, options, port, { includeExtraArgs = true, omitFlags = [] } = {}) {
   const m = { ...defaults, ...model };
@@ -82,7 +97,12 @@ export function buildBasaltArgs(model, options, port, { includeExtraArgs = true,
   put('--gpu', m.gpu);
   put('--kv', options.values?.kv ?? options.kv ?? m.kv);
   put('--kv-resident', m.kv_resident);
-  if (!Number(m.kv_resident)) put('--kv-pool', basaltKvFloor(options.context ?? m.max_context, m.kv_pool));
+  if (!Number(m.kv_resident)) {
+    const nativePoolDefault = m.architecture && m.architecture !== 'qwen4exp' && !m.launchOverrides?.includes('kv_pool')
+      && options.values?.kv_pool == null && tunedValues.kv_pool == null;
+    const pool = nativePoolDefault ? 'on' : m.kv_pool;
+    put('--kv-pool', ['on', 'full'].includes(pool) ? pool : Number(pool) === 0 ? 'on' : basaltKvFloor(options.context ?? m.max_context, pool));
+  }
   put('--max-context', options.context ?? m.max_context);
   // Let Basalt clamp the reply to the remaining context instead of turning a
   // long prompt into a 400 after the user has already waited for prefill.
@@ -101,6 +121,7 @@ export function buildBasaltArgs(model, options, port, { includeExtraArgs = true,
   for (const [key, flag] of Object.entries({ prefill: '--prefill', prefill_cpu_share: '--prefill-cpu-share', pool_workers: '--pool-workers', pool_affinity: '--pool-affinity', mtp_window: '--mtp-window', ple_inflight: '--ple-inflight', adapt_swaps: '--adapt-swaps', ram_reserve_mib: '--ram-reserve-mib', resident_budget_gib: '--resident-budget-gib', checkpoint_pool_mib: '--checkpoint-pool-mib', ple_row_cache: '--ple-row-cache', vram_reserve_mib: '--vram-reserve-mib', adapt_every: '--adapt-every', reasoning_effort: '--reasoning-effort', answer_room: '--answer-room' })) put(flag, key === 'vram_reserve_mib' ? launchVramReserve : m[key]);
   if (visionOn) put('--vision', ['dynamic', 'cpu'].includes(m.vision_mode) ? m.vision_mode : 'dynamic');
   for (const [key, flag] of Object.entries({ conversation_cache_mib: '--conversation-cache-mib', conversation_cache_slots: '--conversation-cache-slots', conversation_cache_min_free_mib: '--conversation-cache-min-free-mib', conversation_cache_disk_mib: '--conversation-cache-disk-mib', conversation_cache_disk_min_tokens: '--conversation-cache-disk-min-tokens' })) put(flag, m[key]);
+  for (const [key, flag] of Object.entries(additionalFlags)) if (!args.includes(flag)) put(flag, m[key]);
   const cacheDir = m.conversation_cache_dir || process.env.BASALT_CONVERSATION_CACHE_DIR;
   if (Number(m.conversation_cache_disk_mib) > 0 && cacheDir) put('--conversation-cache-dir', cacheDir);
   if (includeExtraArgs && m.extra_args?.trim()) {
@@ -516,7 +537,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     const magnitudePrepared = selectedEngine === 'magnitude' ? await prepareMagnitude(model, args, signal) : undefined;
     if (magnitudePrepared) magnitudeOpen(signal);
     let basaltExecutable, launchCompatibility, strictBasaltFlags = [];
-    const compatibleBasaltArgs = (m, options, port) => buildBasaltArgs(m, options, port, { omitFlags: launchCompatibility?.omittedFlags });
+    const compatibleBasaltArgs = (m, options, port) => applyBasaltLaunchValues(buildBasaltArgs(m, options, port, { omitFlags: launchCompatibility?.omittedFlags }), launchCompatibility);
     if (isBasaltFamily(selectedEngine)) {
       basaltExecutable = engineManager.executable(selectedEngine) || (selectedEngine === 'basalt' ? enginePath() : null);
       if (!basaltExecutable) throw new Error('此引擎尚未安装，请到设置 → 推理引擎安装。');
@@ -526,7 +547,8 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       // Reject invalid manual options before releasing a healthy active model.
       // Tuning trials must not benchmark a silently substituted candidate.
       launchCompatibility = await adaptBasaltLaunch({ executable: basaltExecutable, model, generatedArgs,
-        extraArgs: fullArgs.slice(generatedArgs.length), strictFlags: strictBasaltFlags, signal });
+        extraArgs: fullArgs.slice(generatedArgs.length), strictFlags: strictBasaltFlags, allowKvFallback: args.persist !== false, signal });
+      if (launchCompatibility.valueOverrides?.kv) args = { ...args, values: { ...args.values, kv: launchCompatibility.valueOverrides.kv } };
       signal.throwIfAborted();
     }
     if (['llama.cpp', 'koboldcpp'].includes(selectedEngine)) {
@@ -569,8 +591,9 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
       if (kvPlacement?.mode === 'streaming' || kvPlacement?.launchValues || kvPlacement?.autoDrafter) {
         const generatedArgs = buildBasaltArgs(model, { ...args, kvPlacement }, port, { includeExtraArgs: false });
         const fullArgs = buildBasaltArgs(model, { ...args, kvPlacement }, port);
-        launchCompatibility = await adaptBasaltLaunch({ executable, model, generatedArgs, extraArgs: fullArgs.slice(generatedArgs.length),
-          strictFlags: [...strictBasaltFlags, ...(kvPlacement?.mode === 'streaming' ? ['--kv-resident', '--ram-reserve-mib', '--resident-budget-gib'] : [])], signal: planningSignal });
+        const nextCompatibility = await adaptBasaltLaunch({ executable, model, generatedArgs, extraArgs: fullArgs.slice(generatedArgs.length),
+          strictFlags: [...strictBasaltFlags, ...(kvPlacement?.mode === 'streaming' ? ['--kv-resident', '--ram-reserve-mib', '--resident-budget-gib'] : [])], allowKvFallback: args.persist !== false, signal: planningSignal });
+        launchCompatibility = { ...nextCompatibility, valueOverrides: { ...launchCompatibility.valueOverrides, ...nextCompatibility.valueOverrides }, notes: [...new Set([...launchCompatibility.notes, ...nextCompatibility.notes])] };
       }
     } catch (error) {
       instances.delete(id); emit();
@@ -594,7 +617,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
         logs.push({ at: new Date().toISOString(), instanceId: id, line: kvPlacement.reason });
       }
     }
-    i.launchCompatibility = { verified: launchCompatibility.verified, omittedFlags: launchCompatibility.omittedFlags, notes: launchCompatibility.notes };
+    i.launchCompatibility = { verified: launchCompatibility.verified, omittedFlags: launchCompatibility.omittedFlags, valueOverrides: launchCompatibility.valueOverrides, kvFormats: launchCompatibility.kvFormats, notes: launchCompatibility.notes };
     for (const line of launchCompatibility.notes) logs.push({ at: new Date().toISOString(), instanceId: id, line });
     let fd, child;
     try {
@@ -985,6 +1008,16 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
         job.progress = { step: 1, stage: 'integrity', text: '正在检测模型文件和必需资源…', candidate: 0, candidates: 0, results: [] }; job.summary = '正在检测资源完整性…'; emit();
         const files = resolveModelFiles(model.path);
         if (!files.files?.length || files.canLoad === false) throw new Error(files.warnings?.join('；') || '模型资源不完整，无法开始调优。');
+        const tuningEngine = args.engine || model.engine || recommendEngine(model.format, engineManager.state().defaultEngine);
+        if (isBasaltFamily(tuningEngine)) {
+          model.architecture = files.architecture || model.architecture;
+          const executable = engineManager.executable(tuningEngine) || (tuningEngine === 'basalt' ? enginePath() : null);
+          if (executable) {
+            const caps = await adaptBasaltLaunch.describe({ executable, model, signal: abort.signal });
+            if (caps.kv) model.kvFormats = caps.kv.supported;
+            if (caps.flagsVerified) model.unsupportedTuningFields = Object.entries({ ...launchFlags, ...additionalFlags }).filter(([, flag]) => !caps.flags.includes(flag)).map(([key]) => key);
+          }
+        }
         const candidates = getTuningCandidates(model, { ...args, resumeFrom: undefined });
         if (!candidates.length) throw new Error('没有可用于调优的参数组合。');
         job.progress = { step: 1, stage: 'integrity', text: `资源检查完成，共确认 ${files.files.length} 个模型文件`, candidate: 0, candidates: candidates.length, results: [] }; emit();
@@ -1281,12 +1314,29 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
     }
     children.delete(id); instanceLogs.delete(id); instances.delete(id); if (defaultId === id) defaultId = readyInstances()[0]?.id ?? null; emit(); return state();
   }
-  function effectiveBasaltModel(model) { const m = { ...model }; for (const [key, value] of Object.entries(m.autotune?.[isBasaltFamily(m.engine) ? m.engine : 'basalt']?.values ?? {})) if (key !== 'max_context' && (key in defaults || key in fieldMap)) m[fieldMap[key] ?? key] = value; return m; }
+  function effectiveBasaltModel(model) { const m = { ...model }; const tuned = m.autotune?.[isBasaltFamily(m.engine) ? m.engine : 'basalt']?.values ?? {}; for (const [key, value] of Object.entries(tuned)) if (key !== 'max_context' && (key in defaults || key in fieldMap)) m[fieldMap[key] ?? key] = value; if (m.architecture && m.architecture !== 'qwen4exp' && !m.launchOverrides?.includes('kv_pool') && tuned.kv_pool == null) m.kv_pool = 0; return m; }
   function settings(id) { const m = effectiveBasaltModel(findModel(id)); return { model: id, values: Object.fromEntries(fields.map(f => [f.id, m[fieldMap[f.id] ?? f.id] ?? null])), mcp: {}, restartNeeded: true, speedSwitches: [], modelFile: { engine: m.engine || recommendEngine(m.format || (/\.gguf$/i.test(m.path) ? 'gguf' : /\.strata$/i.test(m.path) ? 'strata' : 'basalt'), engineManager.state().defaultEngine), format: m.format ?? (/\.gguf$/i.test(m.path) ? 'gguf' : 'basalt'), architecture: m.architecture ?? null, path: m.path, context: m.sourceContext ?? null, canLoad: true } }; }
+  async function modelCapabilities(id, engine, signal) {
+    const model = findModel(id);
+    engine ||= model.engine || 'basalt';
+    if (!isBasaltFamily(engine)) return { fields: [], verified: false };
+    const executable = engineManager.executable(engine) || (engine === 'basalt' ? enginePath() : null);
+    if (!executable) throw new Error('此引擎尚未安装。');
+    const caps = await adaptBasaltLaunch.describe({ executable, model, signal });
+    const flags = new Set(caps.flags);
+    const flagMap = { ...launchFlags, ...additionalFlags, kv: '--kv', kv_pool: '--kv-pool', max_context: '--max-context', parallel: '--max-running' };
+    const modelFields = fields.filter(f => f.id !== 'q4_mtp').map(field => ({ ...field,
+      ...(caps.flagsVerified && flagMap[field.id] ? { supported: flags.has(flagMap[field.id]) } : {}),
+      ...(field.id === 'kv' && caps.kv ? { choices: caps.kv.supported } : {}) }));
+    const current = [...instances.values()].find(instance => instance.model === id && instance.engine === engine);
+    return { fields: modelFields, kv: caps.kv, verified: caps.verified, note: caps.note,
+      effectiveKv: current?.metrics?.engine?.kv ?? current?.launchCompatibility?.valueOverrides?.kv ?? null,
+      notes: current?.launchCompatibility?.notes ?? [] };
+  }
   function updatedModel(model, { values = {}, base = {} }) {
     const next = { ...model };
     const cleared = new Set();
-    const integers = new Set(['pool_workers', 'mtp_window', 'ple_inflight', 'adapt_swaps', 'kv_resident', 'ram_reserve_mib', 'checkpoint_pool_mib']);
+    const integers = new Set(['pool_workers', 'mtp_window', 'ple_inflight', 'adapt_swaps', 'kv_resident', 'ram_reserve_mib', 'checkpoint_pool_mib', ...Object.keys(additionalFlags)]);
     for (const f of fields) {
       if (!(f.id in values) || JSON.stringify(values[f.id]) === JSON.stringify(base[f.id])) continue;
       const v = values[f.id];
@@ -1326,6 +1376,7 @@ export function createNativeControl({ directory, changed = () => {}, hardwarePro
   const pref = (name, value) => { saved.preferences[name] = value; persist(); return value; };
   return {
     importModel,
+    modelCapabilities,
     magnitudeModels,
     modelFilesBusy: () => modelFileLeases.size > 0,
     acquireModelFiles: ids => {

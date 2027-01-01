@@ -37,20 +37,39 @@ interface SpeedSwitch {
     choiceNote?: string;
 }
 const switchGroup = (sw: SpeedSwitch) => sw.group ?? 'Speed';
+const modelGroupLabels: Record<string, string> = { Responses: '回复设置', Serving: '推理与服务', 'GPU & memory': '显存与内存', 'Image reading': '图像识别', 'Conversation cache': '多对话缓存' };
+const modelValueLabels: Record<string, Record<string, string>> = {
+    pool_affinity: { auto: '自动选择', all: '所有物理核心', 'p-cores': '优先性能核心' },
+    ple_io: { direct: '从磁盘直接读取', ram: '全部载入内存' },
+    conversation_cache_page_lock: { on: '开启', off: '关闭' },
+    conversation_cache_eviction: { lru: '优先淘汰最久未使用', value: '按缓存价值淘汰' },
+    conversation_cache_park_mode: { auto: '自动选择', stream: '流式写入', image: '完整状态镜像' },
+};
 const switchHas = (entries: Record<string, string> | undefined, env: Record<string, string> | undefined) => !!entries && Object.keys(entries).length > 0 && Object.entries(entries).every(([name, value]) => env?.[name] === value);
 const switchIsSet = (sw: SpeedSwitch, env: Record<string, string> | undefined) => switchHas(sw.env, env) || switchHas(sw.legacy, env);
 const switchIsOn = (sw: SpeedSwitch, env: Record<string, string> | undefined) => switchIsSet(sw, env) !== (sw.default === 'on');
-export function NativeSettings({ model, engine }: {
+export function NativeSettings({ model, engine, saveRef }: {
     model: string;
     engine?: string;
+    saveRef?: { current: (() => Promise<boolean>) | null };
 }) {
     const native = useNative();
     const [revision,setRevision]=useState(0);
     const [modelFile, setModelFile] = useState<{ engine?: string; format: string; architecture?: string | null; path: string; context?: number | null; canLoad: boolean } | null>(null);
     const [hints, setHints] = useState<Record<string, string>>({});   // a field's hint worded for this model (the Drafting size)
+    const [modelCapabilities, setModelCapabilities] = useState<{ fields: NativeField[]; verified: boolean; kv?: { supported: string[]; default: string } | null; effectiveKv?: string | null; notes?: string[]; note?: string } | null>(null);
+    const [capabilityError, setCapabilityError] = useState('');
     const [switches, setSwitches] = useState<SpeedSwitch[]>([]);   // the speed switches that apply to this model on this PC
     const [tuned, setTuned] = useState<{ preset: { name: string } | null; changed: TunedChange[] } | null>(null);
     const [values, setValues] = useState<Record<string, any>>({}), [mcp, setMcp] = useState('{}'), [original, setOriginal] = useState(''), [text, setText] = useState(''), [tab, setTab] = useState('fields'), [pending, setPending] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState(''), [query, setQuery] = useState('');
+    useEffect(() => {
+        let active = true;
+        setModelCapabilities(null); setCapabilityError('');
+        if (isBasaltFamily(engine ?? '')) void api.get<NonNullable<typeof modelCapabilities>>(`/api/basalt/model-capabilities?model=${encodeURIComponent(model)}&engine=${encodeURIComponent(engine!)}`).then(result => {
+            if (active) setModelCapabilities(result);
+        }).catch(e => { if (active) setCapabilityError(e.message); });
+        return () => { active = false; };
+    }, [model, engine, revision]);
     useEffect(() => {
         let active = true;
         setOriginal('');
@@ -84,7 +103,7 @@ export function NativeSettings({ model, engine }: {
                 setError(e.message);
         });
         return () => { active = false; };
-    }, [model,revision]);
+    }, [model,engine,revision]);
     const change = (id: string, value: any) => { const next = { ...values, [id]: value }; setValues(next); setText(JSON.stringify(next, null, 2)); setNotice(''); };
     /** The default removes the switch's environment entries, the other state writes them: the model's file then carries nothing for a default launch. */
     const changeSwitch = (sw: SpeedSwitch, on: boolean) => { const env = { ...(values.env ?? {}) }; const write = on !== (sw.default === 'on'); for (const [name, value] of Object.entries(sw.env)) { if (write) env[name] = value; else delete env[name]; } if (!write) for (const name of Object.keys(sw.legacy ?? {})) delete env[name]; change('env', env); };
@@ -105,14 +124,18 @@ export function NativeSettings({ model, engine }: {
             setOriginal(JSON.stringify({ values: result.values, mcp: result.mcp }));
             setNotice(modelFile ? '参数已保存，下次加载该模型时生效。原模型文件未更改。' : 'Saved. Load the model again to apply these settings. A backup of the previous configuration was kept.');
             await refreshNative(true);
+            return true;
         }
         catch (e) {
             setError(e instanceof Error ? e.message : String(e));
+            return false;
         }
         finally {
             setPending(false);
         }
     }
+    useEffect(() => { if (saveRef) saveRef.current = original ? save : null; });
+    useEffect(() => () => { if (saveRef) saveRef.current = null; }, [saveRef]);
     function chooseTab(next: string) {
         if (tab === 'json') {
             try {
@@ -137,12 +160,21 @@ export function NativeSettings({ model, engine }: {
       <summary className="native-settings__summary"><span>{tr('Native engine settings')}</span><Icon name="chevron" size={14} className="native-settings__chev"/></summary>
       {error ? <><ErrorNotice message={tr('Couldn’t load model settings.')} next={tr('Check that the engine is connected and this model is installed, then try again.')} onRetry={() => setRevision(value => value + 1)}/><details className="native-settings-diagnostic"><summary className="small">{tr('Details')}</summary><p className="small muted">{error}</p></details></> : <p className="small muted" role="status">{tr('Reading saved settings…')}</p>}
     </details>;
-    if (modelFile) return <details className="native-settings basalt-model-settings">
+    const modelFields = modelCapabilities?.fields ?? native?.fields ?? [];
+    const visibleModelFields = modelFields.filter(f => f.id !== 'q4_mtp' && f.supported !== false &&
+        (!(engine ?? modelFile?.engine) || isBasaltFamily(engine ?? modelFile?.engine) || ['max_context', 'parallel'].includes(f.id)) &&
+        `${tr(f.label)} ${f.id} ${tr(f.group)}`.toLowerCase().includes(query.toLowerCase()));
+    if (modelFile) return <details className="native-settings basalt-model-settings" open>
       <summary className="native-settings__summary"><span>模型参数与调优 · {modelFile.format.toUpperCase()}</span><Icon name="chevron" size={14} className="native-settings__chev"/></summary>
       <div className="local-model-format"><span>{modelFile.format.toUpperCase()}</span><span>{modelFile.architecture || '架构由引擎加载时识别'}</span>{modelFile.context ? <span>模型上下文上限 {modelFile.context.toLocaleString()}</span> : null}</div>
       <p className="small muted local-model-path" title={modelFile.path}>{modelFile.path}</p>
       <p className="small muted">调优参数单独保存，原模型权重不会更改。不同引擎支持的参数不同，下次加载模型时应用。</p>
-      {(native?.fields ?? []).reduce<string[]>((groups, field) => groups.includes(field.group) ? groups : [...groups, field.group], []).map(group => <section className="native-settings-group" key={group}><h3 className="h4">{tr(group)}</h3>{(native?.fields ?? []).filter(f => f.group === group && f.id !== 'q4_mtp' && (!(engine ?? modelFile.engine) || isBasaltFamily(engine ?? modelFile.engine) || ['max_context', 'parallel'].includes(f.id))).map(field => <label className="native-setting-row" key={field.id}><span><strong>{tr(field.label)}</strong>{field.hint ? <small>{tr(field.hint)}</small> : null}</span><NativeFieldInput field={field} value={values[field.id]} mtpReady={true} onChange={value => change(field.id, value)}/></label>)}</section>)}
+      {isBasaltFamily(engine ?? modelFile.engine) ? <p className="small muted" role="status">{modelCapabilities?.kv ? `此模型支持的 KV 精度：${modelCapabilities.kv.supported.join('、')}；引擎推荐 ${modelCapabilities.kv.default}。${modelCapabilities.effectiveKv ? `当前运行：${modelCapabilities.effectiveKv}。` : ''}` : capabilityError || modelCapabilities?.note || (modelCapabilities ? '此版本未提供可确认的 KV 格式列表，加载时仍会检查兼容性。' : '正在读取当前模型与引擎支持的参数…')}</p> : null}
+      {modelCapabilities?.notes?.map(note => <p className="small muted" key={note}>{note}</p>)}
+      <input className="st-input" type="search" aria-label="搜索模型引擎参数" placeholder="搜索参数名称或用途…" value={query} onChange={e => setQuery(e.target.value)}/>
+      {visibleModelFields.reduce<string[]>((groups, field) => groups.includes(field.group) ? groups : [...groups, field.group], []).map(group => <section className="native-settings-group" key={group}><h3 className="h4">{modelGroupLabels[group] ?? tr(group)}</h3>{visibleModelFields.filter(f => f.group === group).map(field => <label className="native-setting-row" key={field.id}><span><strong>{tr(field.label)}</strong>{field.hint ? <small>{field.id === 'parallel' ? '最多六段对话同时生成；并发请求共享上下文与显存，增加并发可能降低单个请求速度。' : tr(field.hint)}</small> : null}</span><NativeFieldInput field={field} value={values[field.id]} mtpReady={true} onChange={value => change(field.id, value)}/></label>)}</section>)}
+      {!visibleModelFields.length ? <p className="small muted">没有匹配的参数。</p> : null}
+      {modelFields.some(f => f.supported === false) ? <details className="native-settings-diagnostic"><summary className="small muted">当前模型不适用的参数</summary><p className="small muted">{modelFields.filter(f => f.supported === false).map(f => tr(f.label)).join('、')}</p><p className="small muted">已有设置仍会保留，重新加载时按所选模型检查；清空设置可恢复引擎默认。</p>{modelFields.filter(f => f.supported === false && values[f.id] != null).map(field => <label className="native-setting-row" key={field.id}><span>{tr(field.label)}：{String(values[field.id])}</span><Btn onClick={() => change(field.id, null)}>恢复默认</Btn></label>)}</details> : null}
       <div className="native-settings-actions"><Btn variant="primary" disabled={pending || !dirty} onClick={() => void save()}>{pending ? '正在保存…' : '保存调优参数'}</Btn><Btn disabled={pending} onClick={() => { const saved = JSON.parse(original); setValues(saved.values); setText(JSON.stringify(saved.values, null, 2)); setNotice(''); }}>恢复已保存</Btn></div>
       {notice ? <p className="small" role="status">{notice}</p> : null}{error ? <ErrorNotice message={error}/> : null}
     </details>;
@@ -203,7 +235,7 @@ function NativeFieldInput({ field, value, onChange, loopReady, mtpReady, dflash2
     if (field.id === 'q4_loop')    // Loop (2 steps): Off (the default) or On; disabled ("coming soon") until the engine supports it
         return <Select disabled={field.supported === false || !loopReady} ariaLabel={tr(field.label)} value={loopReady ? value ?? 'off' : 'off'} options={[{ value: 'off', label: tr("Off") }, { value: 'on', label: tr("On") }]} onChange={v => onChange(String(v))}/>;
     if (field.type === 'enum')
-        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? ''} options={[{ value: '', label: 'Default' }, ...(field.choices ?? []).map(v => ({ value: v, label: v }))]} onChange={v => onChange(v || null)}/>;
+        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? ''} options={[{ value: '', label: tr('Default') }, ...(value != null && value !== '' && !field.choices?.includes(String(value)) ? [{ value: String(value), label: `${value}（旧配置，加载时检查兼容性）` }] : []), ...(field.choices ?? []).map(v => ({ value: v, label: field.id === 'kv' ? ({nvfp4:'NVFP4（4 位浮点）',fp8:'FP8（8 位浮点）',int8:'INT8（8 位整数）',fp16:'FP16（16 位浮点）',f32:'FP32（32 位浮点）',k8v5:'K8V5（混合精度）'} as Record<string,string>)[v] ?? v : modelValueLabels[field.id]?.[v] ?? v }))]} onChange={v => onChange(v || null)}/>;
     if (field.type === 'number')
         return <DecimalInput disabled={field.supported === false} ariaLabel={tr(field.label)} placeholder={tr("Default")} value={value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value)} onChange={onChange}/>;
     return <input disabled={field.supported === false} className="st-input" aria-label={tr(field.label)} placeholder={tr("Default")} value={Array.isArray(value) ? value.join(', ') : value ?? ''} onChange={e => onChange(e.target.value === '' ? null : field.type === 'array' ? e.target.value.split(',').map(s => s.trim()).filter(Boolean) : field.type === 'number' ? Number(e.target.value) : e.target.value)}/>;

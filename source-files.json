@@ -1,13 +1,33 @@
 [
   {
-    "file": "README.md",
-    "bytes": 1657,
-    "sha256": "6996071b7e437fd5da832d8c7f35cbb7811c509f09a3c5041ccdd03918c828a9"
+    "file": ".gitignore",
+    "bytes": 402,
+    "sha256": "f00bfe752559b930db09a2f6da18120c4c48ba71f84181594ad7a902c1f400fe"
   },
   {
     "file": "build/rebuild.ps1",
     "bytes": 3003,
     "sha256": "b63f8fcb500bc2696b52da382590efc9101fb8d6820a9ef8e9d2226eb7a2250f"
+  },
+  {
+    "file": "docs/模型参数兼容修复.md",
+    "bytes": 3208,
+    "sha256": "12201a55640b62ff03ce15bb340aaa78d3a4b0246f1935f690e9ff4dc6fabcf9"
+  },
+  {
+    "file": "docs/模型参数兼容验证.json",
+    "bytes": 1143,
+    "sha256": "06bb5ee87ef0abaac51963c355cc6dc4c321d25c980f4b6965be86d11eed0c6d"
+  },
+  {
+    "file": "LICENSE",
+    "bytes": 1093,
+    "sha256": "949b9b0aada7476006469e58ee4ffb0e0f68c2d9137e90a356757b61a09d37f0"
+  },
+  {
+    "file": "LICENSE-REPOSITORY-INITIAL.txt",
+    "bytes": 7169,
+    "sha256": "f4e7f373b9b996950337e8d41a4a2939c2d90b7725e9baf3d5084a22717ad328"
   },
   {
     "file": "native/basalt-0.11.0/.dockerignore",
@@ -20,6 +40,11 @@
     "sha256": "a0bee9d04e6b39d1f2325365a0637ddacc90d7987d7d7b28ce8e387f0e07049f"
   },
   {
+    "file": "native/basalt-0.11.0/.github/actions/toolchain/action.yml",
+    "bytes": 9920,
+    "sha256": "a1e822332afc8cca096f836582ee9d4cfd98d351c0d08f8e87b8fcea3433a62c"
+  },
+  {
     "file": "native/basalt-0.11.0/.github/FUNDING.yml",
     "bytes": 68,
     "sha256": "38f7d129f576359129dd80ebb365042c51d88c20a318aa42bf0fa61c4ba25a09"
@@ -28,11 +53,6 @@
     "file": "native/basalt-0.11.0/.github/PULL_REQUEST_TEMPLATE.md",
     "bytes": 3238,
     "sha256": "a0930e99b39c9f2219b2daf23cf561d008098366f08d1b583f0c8e0518ad3fb2"
-  },
-  {
-    "file": "native/basalt-0.11.0/.github/actions/toolchain/action.yml",
-    "bytes": 9920,
-    "sha256": "a1e822332afc8cca096f836582ee9d4cfd98d351c0d08f8e87b8fcea3433a62c"
   },
   {
     "file": "native/basalt-0.11.0/.github/workflows/ci.yml",
@@ -103,41 +123,6 @@
     "file": "native/basalt-0.11.0/AGENTS.md",
     "bytes": 2002,
     "sha256": "4ec4f96308b51d6e8b565e0c712cb5b05e1ca8b8c6bb48bcf518b8981a83c184"
-  },
-  {
-    "file": "native/basalt-0.11.0/CMakeLists.txt",
-    "bytes": 10870,
-    "sha256": "c581e6bf2ee2aa6d47e379792df5eacf21b0f9ab74d8054aeb0a28affd9a2866"
-  },
-  {
-    "file": "native/basalt-0.11.0/CMakePresets.json",
-    "bytes": 481,
-    "sha256": "4dfccc3cad26708006ac945e59c75ef8d3405a2a660f46b615ab908e564369c2"
-  },
-  {
-    "file": "native/basalt-0.11.0/CONTRIBUTING.md",
-    "bytes": 13774,
-    "sha256": "cd44eb38b8038d3afa13011dafbdf676c68289e9c6d88741c96cba682263199d"
-  },
-  {
-    "file": "native/basalt-0.11.0/Dockerfile",
-    "bytes": 5304,
-    "sha256": "187d90a82a6c4bb464a5a2e4c3329063aaed0e7efdb07ea5a7488e3131d1c60c"
-  },
-  {
-    "file": "native/basalt-0.11.0/LICENSE",
-    "bytes": 1069,
-    "sha256": "93e7240a1399b9cea1a65918ea14baea87d4f1fea60262afaaefca081a80df15"
-  },
-  {
-    "file": "native/basalt-0.11.0/README.md",
-    "bytes": 14512,
-    "sha256": "39fea502ffbaa9cf95678824e351171ef18faf2c4f3e63e453bcf2b01ddddf76"
-  },
-  {
-    "file": "native/basalt-0.11.0/THIRD_PARTY_LICENSES",
-    "bytes": 43245,
-    "sha256": "75bd0b9bfbbb03fc2555c8d239a0f65177a74239301f668a0056b9ed52cf9a51"
   },
   {
     "file": "native/basalt-0.11.0/assets/basalt-lockup-dark.png",
@@ -290,9 +275,24 @@
     "sha256": "e2bf6f93d1ef637b390501c748d0794df736298cbff2a581bc912c04763f8555"
   },
   {
+    "file": "native/basalt-0.11.0/CMakeLists.txt",
+    "bytes": 10870,
+    "sha256": "c581e6bf2ee2aa6d47e379792df5eacf21b0f9ab74d8054aeb0a28affd9a2866"
+  },
+  {
+    "file": "native/basalt-0.11.0/CMakePresets.json",
+    "bytes": 481,
+    "sha256": "4dfccc3cad26708006ac945e59c75ef8d3405a2a660f46b615ab908e564369c2"
+  },
+  {
     "file": "native/basalt-0.11.0/conftest.py",
     "bytes": 3642,
     "sha256": "f09ada484a30dce5ffa944c582c46ce2edf66bd4ab57d15de877fa08586f7b43"
+  },
+  {
+    "file": "native/basalt-0.11.0/CONTRIBUTING.md",
+    "bytes": 13774,
+    "sha256": "cd44eb38b8038d3afa13011dafbdf676c68289e9c6d88741c96cba682263199d"
   },
   {
     "file": "native/basalt-0.11.0/data/bench/conv.ids",
@@ -545,6 +545,11 @@
     "sha256": "c31d790ae2274ad370e5181e680dd6b65c404bf393a3f6d7d8d5f05afd1feb50"
   },
   {
+    "file": "native/basalt-0.11.0/Dockerfile",
+    "bytes": 5304,
+    "sha256": "187d90a82a6c4bb464a5a2e4c3329063aaed0e7efdb07ea5a7488e3131d1c60c"
+  },
+  {
     "file": "native/basalt-0.11.0/docs/about.md",
     "bytes": 1914,
     "sha256": "d15657263950795d91da69419a53fa1deb196466c4a264647c37c4be1f1df003"
@@ -738,11 +743,6 @@
     "file": "native/basalt-0.11.0/docs/ci/community-automerge.md",
     "bytes": 11272,
     "sha256": "213b0614aea3a20b57c8e22683745b88aabef6d9c3b24007c115c3cdcbf7547d"
-  },
-  {
-    "file": "native/basalt-0.11.0/docs/community.md",
-    "bytes": 7168,
-    "sha256": "0c47c05a9438998bdd20950a0024cc39f22d3cfece88e42d100b9f308d460127"
   },
   {
     "file": "native/basalt-0.11.0/docs/community/preset.json",
@@ -4000,6 +4000,11 @@
     "sha256": "3030a5df41cb48f694ebb6692c6d4f8c157512a2a0f98f40da8f8b736ee99096"
   },
   {
+    "file": "native/basalt-0.11.0/docs/community.md",
+    "bytes": 7168,
+    "sha256": "0c47c05a9438998bdd20950a0024cc39f22d3cfece88e42d100b9f308d460127"
+  },
+  {
     "file": "native/basalt-0.11.0/docs/configuration/adaptive.md",
     "bytes": 2519,
     "sha256": "85f17b86029f5a718bbd4fac663ab98dc57f3c81f10bd3228d482fea69e31ef4"
@@ -4090,11 +4095,6 @@
     "sha256": "cb0bad6e2fc41d0180d46590bc8b9c72ef0483273ca1ff4c248149ee3a19f68d"
   },
   {
-    "file": "native/basalt-0.11.0/docs/model-file.md",
-    "bytes": 6175,
-    "sha256": "5bb82357655fe34252bdd66b7438406b2c2dcb77dbe881cac5c4dbb91b72bbe5"
-  },
-  {
     "file": "native/basalt-0.11.0/docs/model-file/deepseek.md",
     "bytes": 3100,
     "sha256": "69b1bb229bbe04c8081cbd9a886fa0d1be35cfb1b57371ec10cecb2682608ab8"
@@ -4148,6 +4148,11 @@
     "file": "native/basalt-0.11.0/docs/model-file/qwen4-35b-a3b.md",
     "bytes": 10658,
     "sha256": "e7adaebbc9161d90f19d2ee1415e6c915587e6cd741e6ed8e408b41bc8f933a4"
+  },
+  {
+    "file": "native/basalt-0.11.0/docs/model-file.md",
+    "bytes": 6175,
+    "sha256": "5bb82357655fe34252bdd66b7438406b2c2dcb77dbe881cac5c4dbb91b72bbe5"
   },
   {
     "file": "native/basalt-0.11.0/docs/models/deepseek41.md",
@@ -6095,6 +6100,11 @@
     "sha256": "f6721cb3637eb85a5f7fbe4e0a37888ce4c20f9f558bd96d1ea8400f7a4657ff"
   },
   {
+    "file": "native/basalt-0.11.0/LICENSE",
+    "bytes": 1069,
+    "sha256": "93e7240a1399b9cea1a65918ea14baea87d4f1fea60262afaaefca081a80df15"
+  },
+  {
     "file": "native/basalt-0.11.0/pyproject.toml",
     "bytes": 1011,
     "sha256": "f26548799593a055048dc064fa64e5f79d794182b94ba91f31219d4774ef2417"
@@ -6103,6 +6113,11 @@
     "file": "native/basalt-0.11.0/pytest.ini",
     "bytes": 230,
     "sha256": "6d6cb690cd78ef9237aabdca3954533fa82942afbd682123e3a9e7c10d203e3e"
+  },
+  {
+    "file": "native/basalt-0.11.0/README.md",
+    "bytes": 14512,
+    "sha256": "39fea502ffbaa9cf95678824e351171ef18faf2c4f3e63e453bcf2b01ddddf76"
   },
   {
     "file": "native/basalt-0.11.0/serve/__init__.py",
@@ -7610,11 +7625,6 @@
     "sha256": "8e6d31d2822a852a2cdf1617de7949283bd5af983ce8a6a417e88074dfbd2259"
   },
   {
-    "file": "native/basalt-0.11.0/serve/web/fonts/OFL.txt",
-    "bytes": 4383,
-    "sha256": "c683bfbcc7e087f5d37a54ef628f10387c451a83ddc459b151403a164ac46c90"
-  },
-  {
     "file": "native/basalt-0.11.0/serve/web/fonts/geist-latin-wght.woff2",
     "bytes": 29400,
     "sha256": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1"
@@ -7623,6 +7633,11 @@
     "file": "native/basalt-0.11.0/serve/web/fonts/geist-mono-latin-wght.woff2",
     "bytes": 23128,
     "sha256": "684ad5b531f81d43c1e8c7038262d5db7cdc1f68006e04d6c7769efa8d33c8cc"
+  },
+  {
+    "file": "native/basalt-0.11.0/serve/web/fonts/OFL.txt",
+    "bytes": 4383,
+    "sha256": "c683bfbcc7e087f5d37a54ef628f10387c451a83ddc459b151403a164ac46c90"
   },
   {
     "file": "native/basalt-0.11.0/serve/web/i18n-ar.js",
@@ -13835,11 +13850,6 @@
     "sha256": "5c9ae635d02ab9e7a3bbd486a86d1b09c9e0e21151281dab29430b0b30b6fb50"
   },
   {
-    "file": "native/basalt-0.11.0/src/program/generate.cpp",
-    "bytes": 617,
-    "sha256": "7ec69238f3cdaf862e8b6297ec9f8f8401a6447b5c315bad3731c89af6600daf"
-  },
-  {
     "file": "native/basalt-0.11.0/src/program/generate/adapter.cpp",
     "bytes": 30849,
     "sha256": "8e01823b7cfeee0796a6b3d63bff2d317bbffc112d6b03c5de391864a8cb3a4b"
@@ -13858,6 +13868,11 @@
     "file": "native/basalt-0.11.0/src/program/generate/session_model.hpp",
     "bytes": 992,
     "sha256": "25f89436ddb8e3b952992b8c78626d43b01b11e2fb4ff62e4619791d93f84448"
+  },
+  {
+    "file": "native/basalt-0.11.0/src/program/generate.cpp",
+    "bytes": 617,
+    "sha256": "7ec69238f3cdaf862e8b6297ec9f8f8401a6447b5c315bad3731c89af6600daf"
   },
   {
     "file": "native/basalt-0.11.0/src/program/gpu_select.cpp",
@@ -17035,6 +17050,11 @@
     "sha256": "a290be4422944b22bb8ec578e8c03beec666256e0ae3fc77e5313eea3d976b43"
   },
   {
+    "file": "native/basalt-0.11.0/THIRD_PARTY_LICENSES",
+    "bytes": 43245,
+    "sha256": "75bd0b9bfbbb03fc2555c8d239a0f65177a74239301f668a0056b9ed52cf9a51"
+  },
+  {
     "file": "native/basalt-0.11.0/tools/batch_identity.py",
     "bytes": 12252,
     "sha256": "786c6feaf34bc02b24a970a2e2a316d1ddec6f944d1d02fd40243dd50963ff14"
@@ -17745,11 +17765,6 @@
     "sha256": "e46e91b11ef73cc3991e02843196bd06d257edd673bfb406fa3fde9fd9ae2bab"
   },
   {
-    "file": "native/basalt-0.11.0/tools/migrations/README.md",
-    "bytes": 1214,
-    "sha256": "f4ed5b84cae2785be42bc9bdafc425eb8cb32e83f483449909565fbb2d3a1af0"
-  },
-  {
     "file": "native/basalt-0.11.0/tools/migrations/basalt_v1_to_v2.py",
     "bytes": 5053,
     "sha256": "586cc35544d22f8173b7ea6a7b68690572705c6d3d80c02067345da749a0eea5"
@@ -17758,6 +17773,11 @@
     "file": "native/basalt-0.11.0/tools/migrations/config_v1_to_v2.py",
     "bytes": 4192,
     "sha256": "6f8a1477edcbc94edb1e404a42b0de83ad5d9b8dfa2a6c105e6d13842ec6222d"
+  },
+  {
+    "file": "native/basalt-0.11.0/tools/migrations/README.md",
+    "bytes": 1214,
+    "sha256": "f4ed5b84cae2785be42bc9bdafc425eb8cb32e83f483449909565fbb2d3a1af0"
   },
   {
     "file": "native/basalt-0.11.0/tools/migrations/test_basalt_v1_to_v2.py",
@@ -18025,49 +18045,154 @@
     "sha256": "1c5118306648004c9d82842dd656d0630ec80e43a8a7dea45d6fc38093a0d5c7"
   },
   {
+    "file": "native/gpu-first-kv-manifest.json",
+    "bytes": 10837,
+    "sha256": "51d07afe4a332f6a165980f488051b67b0563822c85c22dd4497515975688f19"
+  },
+  {
+    "file": "native/gpu-first-kv.patch",
+    "bytes": 110174,
+    "sha256": "db2125bff912e48315492ada56bc162a575f2a6442e9b0e04c9752067d95346b"
+  },
+  {
+    "file": "native/swiftfetch/.gitignore",
+    "bytes": 876,
+    "sha256": "d5f17bc8d7920e1bedb2af441a6f2e13c958a30b0e0dd877b073696782ed0874"
+  },
+  {
+    "file": "native/swiftfetch/build.rs",
+    "bytes": 1397,
+    "sha256": "ff189091035a234f518363e6f280fa3967a480198021594cccef402b5b0e80c2"
+  },
+  {
+    "file": "native/swiftfetch/Cargo.lock",
+    "bytes": 80400,
+    "sha256": "d725d94601ab227451dacc5f592b74ddccd62aa75a3cb4c410dab35b7b212ced"
+  },
+  {
+    "file": "native/swiftfetch/Cargo.toml",
+    "bytes": 4021,
+    "sha256": "30a76311da6b1683989d0f047e68cc0a9f7397b191f6ee2d9b70b13ab20d7550"
+  },
+  {
+    "file": "native/swiftfetch/docs/README-v2.md",
+    "bytes": 27251,
+    "sha256": "039116e7f4c42a039d33f602fd69e949a03e8b0c9909976dbf9a7009d83c88fc"
+  },
+  {
+    "file": "native/swiftfetch/examples/basic_download.rs",
+    "bytes": 5301,
+    "sha256": "99bde4f66fe51c0f996fadc0e574b1518efc027c1aaf8864cb730f8834d80fbc"
+  },
+  {
+    "file": "native/swiftfetch/examples/dyn_speed.rs",
+    "bytes": 3575,
+    "sha256": "aa9ee17997ae83ba7b0aa835c1e92a3cd8b942b2f7c9839d4248d81e018a4d13"
+  },
+  {
+    "file": "native/swiftfetch/examples/e2e_cdn.rs",
+    "bytes": 5789,
+    "sha256": "f5bd5ff919a380646e860e526f15309c9352d5f7a5efe54fab3ffcf5176e11b1"
+  },
+  {
+    "file": "native/swiftfetch/plugins/hello_plugin/Cargo.toml",
+    "bytes": 373,
+    "sha256": "bce610e99ca4f3eae9266a78c40e47cbea3fc853849a8bb1f7291e7dedc6a066"
+  },
+  {
+    "file": "native/swiftfetch/plugins/hello_plugin/src/main.rs",
+    "bytes": 5931,
+    "sha256": "4cc5d0b4466e444bd80c6b852bd65ccb089fdfedbf6015d12f977ba164a65fec"
+  },
+  {
+    "file": "native/swiftfetch/README.md",
+    "bytes": 10849,
+    "sha256": "c02c53b5ba1b59023ec898cccb27660ad5fcba3b07ae47408cf20322931d97a4"
+  },
+  {
+    "file": "native/swiftfetch/src/basalt_http.rs",
+    "bytes": 9299,
+    "sha256": "882b31070bfb1708e3b4d87d56d05d0a86482de93d073e00c54ffcdbfd7513ac"
+  },
+  {
+    "file": "native/swiftfetch/src/bt_engine.rs",
+    "bytes": 231485,
+    "sha256": "ee1e3c7930de15c37c12807cdceccd735a1b6e4db7b031739d046fdd891d49c0"
+  },
+  {
+    "file": "native/swiftfetch/src/dht.rs",
+    "bytes": 26775,
+    "sha256": "e4588675319d99ff2893429cd0d457192e5df2f9e90906b392e5f64fb27c38ba"
+  },
+  {
+    "file": "native/swiftfetch/src/dynamic_engine.rs",
+    "bytes": 178125,
+    "sha256": "756fcbfed1c562593f422cd94c6116f2f9ff920a9b078bb6e21936e3d6cce7e7"
+  },
+  {
+    "file": "native/swiftfetch/src/host.rs",
+    "bytes": 18146,
+    "sha256": "cddb0fb7b16e670da99aa0998d8742080aac5bfa55ebe64a2db10da1b0e464c7"
+  },
+  {
+    "file": "native/swiftfetch/src/ipc.rs",
+    "bytes": 8823,
+    "sha256": "84170839794b48271ce7c38637eb22e240f9c0474c22dc221a61f79e68e69359"
+  },
+  {
+    "file": "native/swiftfetch/src/lib.rs",
+    "bytes": 6428,
+    "sha256": "8f507b1d5c6d04df8a00cc8270f22c514cc2b4dce0be67eae85e18044d269935"
+  },
+  {
+    "file": "native/swiftfetch/src/main.rs",
+    "bytes": 52258,
+    "sha256": "25ee50b3aed7abeef1b5456cc7e215ae9f7cc0e4db40a53c32e917ed383a2d4d"
+  },
+  {
+    "file": "native/swiftfetch/src/modules.rs",
+    "bytes": 24995,
+    "sha256": "f3bbe93c66b24601ce4096af7f3fad7bc3296ef6452701a18e71a9ff0fbe8687"
+  },
+  {
+    "file": "native/swiftfetch/src/plugin.rs",
+    "bytes": 25831,
+    "sha256": "623386f0015dfba2c2fe251c8245ec3776cbe10eaab520dc7606efc1ede5cbd6"
+  },
+  {
+    "file": "native/swiftfetch/src/protocols.rs",
+    "bytes": 12599,
+    "sha256": "7f6ce5be38dcfaa2a5c21c6c3cc4b5c29467b897b9f8ca853af0c3a16a765161"
+  },
+  {
+    "file": "native/swiftfetch/src/protocols_impls.rs",
+    "bytes": 89137,
+    "sha256": "8beeafd94afe386866a181e6147c419fdfa254a3a49770530a5dc66bec1fb59f"
+  },
+  {
+    "file": "native/swiftfetch/src/smart_sched.rs",
+    "bytes": 21195,
+    "sha256": "12e64de5e8f459ce915821a72d36f2592d25d6a44be1c8035ce19bc81e2391e9"
+  },
+  {
+    "file": "native/swiftfetch/src/speed_engine.rs",
+    "bytes": 103609,
+    "sha256": "8a0e1b11979b08d42221791c3bd41b84e6d8451c209d3d647938c525a170d5bd"
+  },
+  {
+    "file": "native/swiftfetch/src/upnp.rs",
+    "bytes": 13796,
+    "sha256": "12d1c39a32c5e2d65fd49ac0d6675ffe0101b24a44e377b4c1eed1edb800207d"
+  },
+  {
+    "file": "native/swiftfetch/tests/make_testdata.py",
+    "bytes": 1878,
+    "sha256": "47580765a52db580a5dfdb9163778c31ec5d1740325605451d4dc0df7562173b"
+  },
+  {
     "file": "project/AGENTS.md",
     "bytes": 971,
     "sha256": "9d21c459058412356e87ac653e1b9ed7d50bb98b2cd01636c70ff400d331b36b"
-  },
-  {
-    "file": "project/LICENSE",
-    "bytes": 1093,
-    "sha256": "949b9b0aada7476006469e58ee4ffb0e0f68c2d9137e90a356757b61a09d37f0"
-  },
-  {
-    "file": "project/README.md",
-    "bytes": 10442,
-    "sha256": "9c06ddb5850659984c03dd0a0fec4a97036007e0f99b8c7902170238cad06002"
-  },
-  {
-    "file": "project/RELEASE-NOTES-0.2.40.md",
-    "bytes": 4579,
-    "sha256": "3fe7d3992bc6846a63c7443990e6341174e68f17902dba16d7bef99bc0b5c33c"
-  },
-  {
-    "file": "project/RELEASE-NOTES-0.2.41.md",
-    "bytes": 9487,
-    "sha256": "ba46d395ed9379e532cd0ee6d4afe98874c7cbb10d8175e4f97252555b4fff8e"
-  },
-  {
-    "file": "project/RELEASE-NOTES-0.2.42.md",
-    "bytes": 997,
-    "sha256": "29823d599c96f2f50eeb08c71e7f6639fda71aa44caba00cdcd6cff0bdb9aedd"
-  },
-  {
-    "file": "project/RELEASE-NOTES-0.2.43.md",
-    "bytes": 3572,
-    "sha256": "9b48b116cff305bcddd23d26a1e1ca6e3fff8ad64ebb029de52b2a364fca0fe5"
-  },
-  {
-    "file": "project/SOURCE-NOTES.md",
-    "bytes": 6423,
-    "sha256": "6c0b90db9a39f4c2207b4a0fda16bbfdaba32bf4ddb23e638c282e33d2222dae"
-  },
-  {
-    "file": "project/THIRD-PARTY-NOTICES.md",
-    "bytes": 2541,
-    "sha256": "9e825cf5fa55f7267b2a32ffb1aa1bc374dd53f1da35ff57d5d6fe7def91a23c"
   },
   {
     "file": "project/compact-components.json",
@@ -18085,6 +18210,11 @@
     "sha256": "787d4d9b38d7f951991f01a418328b036a0087b264ddd6695fc622c9c67dc0e8"
   },
   {
+    "file": "project/desktop/src-tauri/build.rs",
+    "bytes": 195,
+    "sha256": "394cf6d21d32a6f4d53742fffe0020ead1b1755a70a7acf6d9d1c628eeee02eb"
+  },
+  {
     "file": "project/desktop/src-tauri/Cargo.lock",
     "bytes": 141705,
     "sha256": "575de48e5c67775dcf8bdbcb6d34c2bfe0cdde38bc28285ff232a75ada30060d"
@@ -18093,11 +18223,6 @@
     "file": "project/desktop/src-tauri/Cargo.toml",
     "bytes": 1633,
     "sha256": "dd752dc7281b4eff4e67db40e2b5384ec29e68c26e1b50a7d3a293af540d41b0"
-  },
-  {
-    "file": "project/desktop/src-tauri/build.rs",
-    "bytes": 195,
-    "sha256": "394cf6d21d32a6f4d53742fffe0020ead1b1755a70a7acf6d9d1c628eeee02eb"
   },
   {
     "file": "project/desktop/src-tauri/icons/128x128.png",
@@ -18118,6 +18243,21 @@
     "file": "project/desktop/src-tauri/icons/64x64.png",
     "bytes": 3042,
     "sha256": "8a1e634f20f4ea189249fe1995a30d5387dddf52dfe39d82d46640349c534673"
+  },
+  {
+    "file": "project/desktop/src-tauri/icons/icon.icns",
+    "bytes": 68744,
+    "sha256": "0809f094ac35d18fc8d4551d8617702dc3374c8749816878988e852b0c9c0740"
+  },
+  {
+    "file": "project/desktop/src-tauri/icons/icon.ico",
+    "bytes": 39100,
+    "sha256": "9599fbebbea25b2c03153214442c13eb208462fab57679ea8f5b83fec6799c98"
+  },
+  {
+    "file": "project/desktop/src-tauri/icons/icon.png",
+    "bytes": 22659,
+    "sha256": "1e0c8786e8c834346fd72363eddf84ef708376cc88442d99e4f437af2b991efa"
   },
   {
     "file": "project/desktop/src-tauri/icons/Square107x107Logo.png",
@@ -18170,21 +18310,6 @@
     "sha256": "ea8c319226e2f0be92d108f3b8cb7f521d2003dba788a108a78ecca66824bd5c"
   },
   {
-    "file": "project/desktop/src-tauri/icons/icon.icns",
-    "bytes": 68744,
-    "sha256": "0809f094ac35d18fc8d4551d8617702dc3374c8749816878988e852b0c9c0740"
-  },
-  {
-    "file": "project/desktop/src-tauri/icons/icon.ico",
-    "bytes": 39100,
-    "sha256": "9599fbebbea25b2c03153214442c13eb208462fab57679ea8f5b83fec6799c98"
-  },
-  {
-    "file": "project/desktop/src-tauri/icons/icon.png",
-    "bytes": 22659,
-    "sha256": "1e0c8786e8c834346fd72363eddf84ef708376cc88442d99e4f437af2b991efa"
-  },
-  {
     "file": "project/desktop/src-tauri/src/desktoplog.rs",
     "bytes": 28845,
     "sha256": "95efb655e5093ac015c4005da69bb9690b8bf444f3c0fb7c700d7a6ed7aaefec"
@@ -18235,16 +18360,6 @@
     "sha256": "3d594302edd7b640e8b42059640e2b9f364f32e7e8b7a513c3fb774ae9ef5209"
   },
   {
-    "file": "project/engines/converters/basalt-source.json",
-    "bytes": 25157,
-    "sha256": "4820a7c9082ffc49a8b68fdf81acaace8b19a76bf841124a64877dd5fd4d2a85"
-  },
-  {
-    "file": "project/engines/converters/basalt/LICENSE",
-    "bytes": 1069,
-    "sha256": "93e7240a1399b9cea1a65918ea14baea87d4f1fea60262afaaefca081a80df15"
-  },
-  {
     "file": "project/engines/converters/basalt/data/draft-vocab/inkling2-dflash2.txt",
     "bytes": 211435,
     "sha256": "9ce268b85ee6d3945e82093130a7c26c2640e379dd550df090f15dc3362ca655"
@@ -18258,6 +18373,11 @@
     "file": "project/engines/converters/basalt/data/draft-vocab/qwen4-mtp.txt",
     "bytes": 134867,
     "sha256": "9a9b3b442b5019a22b8bc00c94fe7b77752af9fc5ec8917a5ddd7aa7a438033c"
+  },
+  {
+    "file": "project/engines/converters/basalt/LICENSE",
+    "bytes": 1069,
+    "sha256": "93e7240a1399b9cea1a65918ea14baea87d4f1fea60262afaaefca081a80df15"
   },
   {
     "file": "project/engines/converters/basalt/tools/batch_identity.py",
@@ -19095,6 +19215,11 @@
     "sha256": "a4aac7fa2b5cb0cc253bc80f7b9a7e14b7b6598dc5afe9ec7a5bba8eb88451b5"
   },
   {
+    "file": "project/engines/converters/basalt-source.json",
+    "bytes": 25157,
+    "sha256": "4820a7c9082ffc49a8b68fdf81acaace8b19a76bf841124a64877dd5fd4d2a85"
+  },
+  {
     "file": "project/harness/BUNDLE.json",
     "bytes": 1595,
     "sha256": "21a45b61911d998b63eb7ad69b1d71dd1d3fcb149a00b33330f0f1ec0bcbc4a1"
@@ -19105,6 +19230,11 @@
     "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be"
   },
   {
+    "file": "project/harness/package.json",
+    "bytes": 8068,
+    "sha256": "ff1ed9cc86bc4d24ff4cce92cc2c119cdab0ef9039fa52006882952ee5da9255"
+  },
+  {
     "file": "project/harness/README.i18n.yaml",
     "bytes": 767,
     "sha256": "548827274d533b405cd3a1f2ca59f901ef7a0bf364b3543c3caa57af4fc145c5"
@@ -19113,11 +19243,6 @@
     "file": "project/harness/THIRD_PARTY_NOTICES.md",
     "bytes": 24780,
     "sha256": "260b8f9e14d68c083c8abe5d0c6b4cb5212d5f03025f327fdcd9656629222879"
-  },
-  {
-    "file": "project/harness/package.json",
-    "bytes": 8068,
-    "sha256": "ff1ed9cc86bc4d24ff4cce92cc2c119cdab0ef9039fa52006882952ee5da9255"
   },
   {
     "file": "project/host/index.html",
@@ -19340,11 +19465,6 @@
     "sha256": "c4e22385925e5e47c8efc89adfe651b30717218125d290df0b7299baa7fbe573"
   },
   {
-    "file": "project/host/server/agent/README.md",
-    "bytes": 29396,
-    "sha256": "78c2e3d71af649954230becf06b5de807bef6a79a5d13b131aa0dba96929670e"
-  },
-  {
     "file": "project/host/server/agent/admin-tool-mcp.mjs",
     "bytes": 9411,
     "sha256": "19f5175bf69a41099edeb9f272851054bd4f2fb344bc235ed6a2db5bd9383112"
@@ -19510,14 +19630,14 @@
     "sha256": "1ad91239772f4af150829052f847c21c795681693bc4422097a12fcb4eac2d78"
   },
   {
-    "file": "project/host/server/agent/profile.mjs.before-qwen4-subagents12.bak",
-    "bytes": 41806,
-    "sha256": "7ea23f460773a3458dbd79c48b4878f99146e73717e5c7c9a2105d3ca60e6eb3"
-  },
-  {
     "file": "project/host/server/agent/progress-guard.mjs",
     "bytes": 6491,
     "sha256": "3b90656c2746206c46cb98ee4372dd23a96ea4eae3aee3c4c48685d9de9cd3ea"
+  },
+  {
+    "file": "project/host/server/agent/README.md",
+    "bytes": 29396,
+    "sha256": "78c2e3d71af649954230becf06b5de807bef6a79a5d13b131aa0dba96929670e"
   },
   {
     "file": "project/host/server/agent/reply-cut.mjs",
@@ -19616,8 +19736,8 @@
   },
   {
     "file": "project/host/server/basalt-autotune.mjs",
-    "bytes": 29087,
-    "sha256": "df6ebb2f8c2f239c5ac2b2ee22598536d20b969eaa7587d1fdb04debf1b87eed"
+    "bytes": 30186,
+    "sha256": "d47255f44a7a47a96ca76392f08a94359966cc96fe6770acf8c02a6560e686e6"
   },
   {
     "file": "project/host/server/basalt-bootstrap.mjs",
@@ -19656,8 +19776,8 @@
   },
   {
     "file": "project/host/server/basalt-control.mjs",
-    "bytes": 128997,
-    "sha256": "168f1c7a77b5fa2b9ec8bbc67e16e677ff4299fa2249d1a6d8bc6339bdb8b848"
+    "bytes": 136475,
+    "sha256": "f71eb02b19de8173199de143b661bc8e5330d319956c2c0a9e2dec85d2be7125"
   },
   {
     "file": "project/host/server/basalt-conversion-io.mjs",
@@ -19711,13 +19831,13 @@
   },
   {
     "file": "project/host/server/basalt-kv-placement.mjs",
-    "bytes": 14019,
-    "sha256": "9279cdd37134b094e91d2b24877278a859c7ea627db308570e5f43cfde71e0d0"
+    "bytes": 14651,
+    "sha256": "42f3720ce6beb36781b1ba8861abdfc2dc67a9fb78a7fe3efef705eaf449c45b"
   },
   {
     "file": "project/host/server/basalt-launch-compat.mjs",
-    "bytes": 8957,
-    "sha256": "91c8e2c08706ae21e5ee01ac83eb6b336ed7ce5d8b0cb4301e03cce9555a724f"
+    "bytes": 11037,
+    "sha256": "272fac96686ede7417624d13c919cecbb54b73fa054e9a3c63b407bc011d3793"
   },
   {
     "file": "project/host/server/basalt-magnitude.mjs",
@@ -19733,6 +19853,11 @@
     "file": "project/host/server/basalt-memory.mjs",
     "bytes": 7054,
     "sha256": "80f4026d561fc5eb78375b1b6224852c6a3e95d972475561275208bbde552d89"
+  },
+  {
+    "file": "project/host/server/basalt-model-capabilities.mjs",
+    "bytes": 4598,
+    "sha256": "25d3f6c2bcaf91ad86460d36ad38b56ab4fa66df8984efadc0151431a4e68fb1"
   },
   {
     "file": "project/host/server/basalt-model-files.mjs",
@@ -19751,8 +19876,8 @@
   },
   {
     "file": "project/host/server/basalt-platform.mjs",
-    "bytes": 13032,
-    "sha256": "3595495f0a29c5b361eb307bcfd1d445d38e815553fd5dc20f928eb08bb308c7"
+    "bytes": 13217,
+    "sha256": "dc85ad8aa305cd14ba1794848d72ee20024aa652345bfdec275bf9451fdeb102"
   },
   {
     "file": "project/host/server/basalt-plugin-market.mjs",
@@ -20505,11 +20630,6 @@
     "sha256": "2265305308cf5c02544c6cbd34a82557c6cf95868fadf5e26f1e91aa5b1f2bea"
   },
   {
-    "file": "project/host/src/assets/icons/README.md",
-    "bytes": 1024,
-    "sha256": "72e12ac05525574ada294c41321754d4ce90bfa51ddb0eb1289b489572cfaf41"
-  },
-  {
     "file": "project/host/src/assets/icons/engine.svg",
     "bytes": 8684,
     "sha256": "be3c917cd2dafa6703cd4bb47cdab5adb6b51618f5c28ee835aa432ed37ba542"
@@ -20528,6 +20648,11 @@
     "file": "project/host/src/assets/icons/models.svg",
     "bytes": 8844,
     "sha256": "e3db263eff4ec3606e0304e97a716236a6d0a72c908121063472c69acdcf6b46"
+  },
+  {
+    "file": "project/host/src/assets/icons/README.md",
+    "bytes": 1024,
+    "sha256": "72e12ac05525574ada294c41321754d4ce90bfa51ddb0eb1289b489572cfaf41"
   },
   {
     "file": "project/host/src/assets/icons/skills.svg",
@@ -20583,6 +20708,11 @@
     "file": "project/host/src/components/Brand.tsx",
     "bytes": 1402,
     "sha256": "1af356fe7ad4412aec27f6c4cbcb83ad299cbb7778da4ecf07d684eec9cebfc0"
+  },
+  {
+    "file": "project/host/src/components/charts.tsx",
+    "bytes": 10132,
+    "sha256": "0b0dc26c5114495b379f5b6b38895599898b90ccfc7eb1848c03ca77b9bc588e"
   },
   {
     "file": "project/host/src/components/ChatDefaultsSetting.tsx",
@@ -20670,6 +20800,11 @@
     "sha256": "da04cf6456e221d101a23ba3745a8037a4de5a77683b6bca9d8520a8c5815cba"
   },
   {
+    "file": "project/host/src/components/DownloadedModelSetup.tsx",
+    "bytes": 5013,
+    "sha256": "58e572f9611effa95ee89b521b04e0a7be89eb8d6af23cb41d6f089f15fede5d"
+  },
+  {
     "file": "project/host/src/components/DownloadEngineSettings.tsx",
     "bytes": 7836,
     "sha256": "e40e1d5c6732e3bb574df942cdb2d92bee1daa2c32da9ff38d4b8f6278e5ed35"
@@ -20683,11 +20818,6 @@
     "file": "project/host/src/components/DownloadSourceSetting.tsx",
     "bytes": 1941,
     "sha256": "4eb04178def99ddd14a22366e124e9c363687d2713e48be956a706ee2c791a9f"
-  },
-  {
-    "file": "project/host/src/components/DownloadedModelSetup.tsx",
-    "bytes": 5013,
-    "sha256": "58e572f9611effa95ee89b521b04e0a7be89eb8d6af23cb41d6f089f15fede5d"
   },
   {
     "file": "project/host/src/components/DownloadsPanel.tsx",
@@ -20783,6 +20913,11 @@
     "file": "project/host/src/components/HelperLimitSetting.tsx",
     "bytes": 1664,
     "sha256": "c0a8791a32736d4bb63433e5d2cef148236dfc032998ea98ef5205bd5a542ef8"
+  },
+  {
+    "file": "project/host/src/components/layout.tsx",
+    "bytes": 2105,
+    "sha256": "ca3d4c22c12e7aa66de1762afe37de780f4f89af84ceb3e581e55ea2a6dcaed8"
   },
   {
     "file": "project/host/src/components/LifecycleNotice.tsx",
@@ -20886,8 +21021,8 @@
   },
   {
     "file": "project/host/src/components/NativeSettings.tsx",
-    "bytes": 26410,
-    "sha256": "b5102262be03d760f21d3b1c70e408efd87cf1e6a22df17182089f32f731fa2b"
+    "bytes": 30850,
+    "sha256": "479883e83463c52908f219de924291ca883b8733e11597ec154ef4f0e39ccc1b"
   },
   {
     "file": "project/host/src/components/NativeSettingsFile.tsx",
@@ -21015,14 +21150,14 @@
     "sha256": "003ec4c01b13836ce0ed0e74be97a1399eb2af6655569c2c275f277c1b8343ca"
   },
   {
-    "file": "project/host/src/components/RunPreview.tsx",
-    "bytes": 6016,
-    "sha256": "026b1e55904e4b4b01cf2c1e195f3aa5848651beb3722fc7b8749c86a9d9557b"
-  },
-  {
     "file": "project/host/src/components/RunningModels.tsx",
     "bytes": 3044,
     "sha256": "978583137941cf76d8f3ea507d54fed2887e81af8684cb6c3b44826cab4ea496"
+  },
+  {
+    "file": "project/host/src/components/RunPreview.tsx",
+    "bytes": 6016,
+    "sha256": "026b1e55904e4b4b01cf2c1e195f3aa5848651beb3722fc7b8749c86a9d9557b"
   },
   {
     "file": "project/host/src/components/SettingsEngine.tsx",
@@ -21130,6 +21265,11 @@
     "sha256": "fced661966c8ff7a69982f6b5c9c95eab0eb9fbddd15a376ab65f750d3e78bf8"
   },
   {
+    "file": "project/host/src/components/ui.tsx",
+    "bytes": 29434,
+    "sha256": "48e4d5557eb7e774a6ce6c833630ecf5052bb14878fa6c2e4ffaec00b1e131e6"
+  },
+  {
     "file": "project/host/src/components/UsageDashboard.tsx",
     "bytes": 8309,
     "sha256": "472c88e8946cf56e489bdd4a6a770c34f34299294e82c088e6d70e5d4e6263ff"
@@ -21163,21 +21303,6 @@
     "file": "project/host/src/components/VersionPicker.tsx",
     "bytes": 12653,
     "sha256": "38f5a1323af46c935b23a03d8f7269737d05485e84f4d6dca22ebb1bd2489adb"
-  },
-  {
-    "file": "project/host/src/components/charts.tsx",
-    "bytes": 10132,
-    "sha256": "0b0dc26c5114495b379f5b6b38895599898b90ccfc7eb1848c03ca77b9bc588e"
-  },
-  {
-    "file": "project/host/src/components/layout.tsx",
-    "bytes": 2105,
-    "sha256": "ca3d4c22c12e7aa66de1762afe37de780f4f89af84ceb3e581e55ea2a6dcaed8"
-  },
-  {
-    "file": "project/host/src/components/ui.tsx",
-    "bytes": 29434,
-    "sha256": "48e4d5557eb7e774a6ce6c833630ecf5052bb14878fa6c2e4ffaec00b1e131e6"
   },
   {
     "file": "project/host/src/lib/agent-ask.ts",
@@ -23071,8 +23196,8 @@
   },
   {
     "file": "project/host/src/screens/BasaltModels.tsx",
-    "bytes": 21424,
-    "sha256": "e58cb0cde81b51371e5ec58e59f9c5346ebf1e004ace37a6174e4f9302505382"
+    "bytes": 21704,
+    "sha256": "f4308157b4770449bc656f3477c6396ff8bb5e97b202d29dbf47643800765df5"
   },
   {
     "file": "project/host/src/screens/Chat.tsx",
@@ -23571,8 +23696,8 @@
   },
   {
     "file": "project/host/tests/basalt-adapter.test.mjs",
-    "bytes": 16032,
-    "sha256": "75594fea481ef536f83117cfb8773aff2bb58e70a67dcb305d0ab5ed5755146e"
+    "bytes": 16672,
+    "sha256": "9f462f4000cb8d1d9dd2c427682c047e775f396cfdf14905b89ccfc35eca31d1"
   },
   {
     "file": "project/host/tests/basalt-auto-gpu-toolchain.test.mjs",
@@ -23581,8 +23706,8 @@
   },
   {
     "file": "project/host/tests/basalt-autotune.test.mjs",
-    "bytes": 23307,
-    "sha256": "9dd6fd6f2b38dae87c6096938e094e58d8a5b0bf173f98413f09175332f1186a"
+    "bytes": 24088,
+    "sha256": "528a745e13b2bc66beaf180dfdcc677c9038a8262c76a23981803f3f13d59d7b"
   },
   {
     "file": "project/host/tests/basalt-chat-context.test.mjs",
@@ -23656,13 +23781,13 @@
   },
   {
     "file": "project/host/tests/basalt-kv-placement.test.mjs",
-    "bytes": 37040,
-    "sha256": "eca6248d6e4ad5e87b5f4d38633b7ee18307bb6cedc17085b5ca3bc7dcc841f2"
+    "bytes": 37945,
+    "sha256": "2c1acfd86294752ee9d89d3b1b60a5333352bede2bf0787cf678fea7131d93ab"
   },
   {
     "file": "project/host/tests/basalt-launch-compat.test.mjs",
-    "bytes": 13440,
-    "sha256": "93762c985bb7c7703add6bb17a3bd143cd952755aafe468e3093f309e48db2fd"
+    "bytes": 16177,
+    "sha256": "15ca7f16ed7b18136fce5304363c6f346fdec773269ba3de1ed9754c18052cfe"
   },
   {
     "file": "project/host/tests/basalt-magnitude-integration.test.mjs",
@@ -23688,6 +23813,11 @@
     "file": "project/host/tests/basalt-migration.test.mjs",
     "bytes": 2289,
     "sha256": "3ad3f42d72b68e65702c9821506c98c8e486fd670a70b811c4d9050656dd53ba"
+  },
+  {
+    "file": "project/host/tests/basalt-model-capabilities.test.mjs",
+    "bytes": 3710,
+    "sha256": "f40582b8e82d6722c4e17c5a26d22c8b83c316f2a3092137e55db1490d56b40d"
   },
   {
     "file": "project/host/tests/basalt-model-files.test.mjs",
@@ -26035,9 +26165,39 @@
     "sha256": "e4ec80e3f0a7e0b4e505b50c7fc3a8d6459c223c5b488664430223f5a26c8d3a"
   },
   {
+    "file": "project/LICENSE",
+    "bytes": 1093,
+    "sha256": "949b9b0aada7476006469e58ee4ffb0e0f68c2d9137e90a356757b61a09d37f0"
+  },
+  {
     "file": "project/offline-assets-manifest.json",
     "bytes": 15982,
     "sha256": "74b7aeb2fdafb079ed8b3111bfb7e3bdfdec7d3d82898bd161c2872745bd857e"
+  },
+  {
+    "file": "project/README.md",
+    "bytes": 10437,
+    "sha256": "ea086154b19e34ed7565cd6f1fed747d0e46699e023fd2425f445fdf00181e05"
+  },
+  {
+    "file": "project/RELEASE-NOTES-0.2.40.md",
+    "bytes": 4579,
+    "sha256": "3fe7d3992bc6846a63c7443990e6341174e68f17902dba16d7bef99bc0b5c33c"
+  },
+  {
+    "file": "project/RELEASE-NOTES-0.2.41.md",
+    "bytes": 9487,
+    "sha256": "ba46d395ed9379e532cd0ee6d4afe98874c7cbb10d8175e4f97252555b4fff8e"
+  },
+  {
+    "file": "project/RELEASE-NOTES-0.2.42.md",
+    "bytes": 997,
+    "sha256": "29823d599c96f2f50eeb08c71e7f6639fda71aa44caba00cdcd6cff0bdb9aedd"
+  },
+  {
+    "file": "project/RELEASE-NOTES-0.2.43.md",
+    "bytes": 3572,
+    "sha256": "9b48b116cff305bcddd23d26a1e1ca6e3fff8ad64ebb029de52b2a364fca0fe5"
   },
   {
     "file": "project/scripts/BasaltLifecycle.cs",
@@ -26105,6 +26265,11 @@
     "sha256": "c03746f499fc9f6067017deb75c6217a71a600eeab0545946d9c3bca11c97855"
   },
   {
+    "file": "project/scripts/generate-brand.mjs",
+    "bytes": 4342,
+    "sha256": "895ccc68a5f0ff3f5f00f4aefd5bddb241923c511b48dc4abb205331061fd7d5"
+  },
+  {
     "file": "project/scripts/Get-Engines.ps1",
     "bytes": 2586,
     "sha256": "a3d98d63abb9c71c5cfe710febee2d35f0cbd060e4b722565ddbed5867006535"
@@ -26140,39 +26305,14 @@
     "sha256": "e4d3a1b889a09647a8fc82edc5cf737741584140e23eb211e8bd64b55bb8047b"
   },
   {
-    "file": "project/scripts/New-ReleaseManifest.ps1",
-    "bytes": 1472,
-    "sha256": "de45edb04f57254a8e324c51dbfff162cf331838cb9710ac8a217ffbae944e67"
-  },
-  {
-    "file": "project/scripts/Prepare-CoreRuntime.ps1",
-    "bytes": 3864,
-    "sha256": "8b3ea465ace1b472b8735881b853fec433f1ec02be8746994c98e6081d42ac4a"
-  },
-  {
-    "file": "project/scripts/Test-CompactInstallerRuntime.ps1",
-    "bytes": 14004,
-    "sha256": "67eb4da4bb36fdc761b974556dbc603ac8f309a846c8354368688c21aa31fd54"
-  },
-  {
-    "file": "project/scripts/Test-Lifecycle.ps1",
-    "bytes": 14965,
-    "sha256": "869090238e1ccb8b13cfa28ea4dd3c218ad4a39d23c8f26fe1f0f2191f8efde0"
-  },
-  {
-    "file": "project/scripts/ToolInventory.psm1",
-    "bytes": 10430,
-    "sha256": "1d7a8acf68a56d858cdc31337b76263f8ba812f12fbcbd30228ad1d3e70369a1"
-  },
-  {
-    "file": "project/scripts/generate-brand.mjs",
-    "bytes": 4342,
-    "sha256": "895ccc68a5f0ff3f5f00f4aefd5bddb241923c511b48dc4abb205331061fd7d5"
-  },
-  {
     "file": "project/scripts/measure-core.py",
     "bytes": 1770,
     "sha256": "0c0315a13bc7f9e5112841b5602fa122985619716a278c69ff09656922fa4fd4"
+  },
+  {
+    "file": "project/scripts/New-ReleaseManifest.ps1",
+    "bytes": 1472,
+    "sha256": "de45edb04f57254a8e324c51dbfff162cf331838cb9710ac8a217ffbae944e67"
   },
   {
     "file": "project/scripts/package-compact.py",
@@ -26195,9 +26335,34 @@
     "sha256": "8657b63d709e7f7f3d40d1778f5716b10d009131c9f0c97b31b255c8f3075327"
   },
   {
+    "file": "project/scripts/Prepare-CoreRuntime.ps1",
+    "bytes": 3864,
+    "sha256": "8b3ea465ace1b472b8735881b853fec433f1ec02be8746994c98e6081d42ac4a"
+  },
+  {
     "file": "project/scripts/test-compact-installer-runtime.py",
     "bytes": 6494,
     "sha256": "5dea2d4fddd0597419177672141099574a1eb9623a3d25d9ce53f079a3c3113f"
+  },
+  {
+    "file": "project/scripts/Test-CompactInstallerRuntime.ps1",
+    "bytes": 14004,
+    "sha256": "67eb4da4bb36fdc761b974556dbc603ac8f309a846c8354368688c21aa31fd54"
+  },
+  {
+    "file": "project/scripts/Test-Lifecycle.ps1",
+    "bytes": 14965,
+    "sha256": "869090238e1ccb8b13cfa28ea4dd3c218ad4a39d23c8f26fe1f0f2191f8efde0"
+  },
+  {
+    "file": "project/scripts/ToolInventory.psm1",
+    "bytes": 10430,
+    "sha256": "1d7a8acf68a56d858cdc31337b76263f8ba812f12fbcbd30228ad1d3e70369a1"
+  },
+  {
+    "file": "project/SOURCE-NOTES.md",
+    "bytes": 6423,
+    "sha256": "6c0b90db9a39f4c2207b4a0fda16bbfdaba32bf4ddb23e638c282e33d2222dae"
   },
   {
     "file": "project/swiftfetch-manifest.json",
@@ -26220,9 +26385,19 @@
     "sha256": "135fc833e5445902477e7d15d324be2750d9d49c050e8a93b82b11abf62369a7"
   },
   {
-    "file": "validation-0.2.47.json",
-    "bytes": 1014,
-    "sha256": "0fa0fee60d85e6bc494784c6e4fb55a5192217e44b798de8d86a098b2fb56b17"
+    "file": "project/THIRD-PARTY-NOTICES.md",
+    "bytes": 2541,
+    "sha256": "9e825cf5fa55f7267b2a32ffb1aa1bc374dd53f1da35ff57d5d6fe7def91a23c"
+  },
+  {
+    "file": "README-归档范围.txt",
+    "bytes": 339,
+    "sha256": "ee969fd314e36b6591d710009756e6b76727c1295bfc269caf8f00b41ac51312"
+  },
+  {
+    "file": "README.md",
+    "bytes": 3147,
+    "sha256": "ab1ab8c686eede75c750f6407648d96553f6a0014a73fe07c137e57194d3fba4"
   },
   {
     "file": "更新说明.md",

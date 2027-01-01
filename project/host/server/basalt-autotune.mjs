@@ -5,6 +5,7 @@ import { inspectBasaltModel } from './basalt-model-files.mjs';
 import { availableParallelism } from 'node:os';
 import { readFileSync, existsSync } from 'node:fs';
 import { basaltKvFloor } from './basalt-memory.mjs';
+import { compatibleBasaltKv } from './basalt-model-capabilities.mjs';
 
 const unique = values => [...new Set(values.filter(value => value !== undefined && value !== null))];
 const stable = value => JSON.stringify(value, Object.keys(value).sort());
@@ -99,7 +100,7 @@ export function tuningCandidates(model, args, engineManager, recommendEngine) {
   if (isBasaltFamily(engine)) base.values = { prefill: model.prefill ?? 'auto', spec: model.spec ?? 8, kv: model.kv ?? 'nvfp4',
     resident_budget_gib: model.resident_budget_gib ?? 14,
     ...(model.kv_resident !== undefined ? { kv_resident: model.kv_resident } : {}), ram_reserve_mib: model.ram_reserve_mib ?? 0,
-    checkpoint_pool_mib: Math.max(256, model.checkpoint_pool_mib ?? 256), kv_pool: basaltKvFloor(base.context, model.kv_pool ?? 16384),
+    checkpoint_pool_mib: Math.max(256, model.checkpoint_pool_mib ?? 256), kv_pool: model.architecture && model.architecture !== 'qwen4exp' && !model.launchOverrides?.includes('kv_pool') ? 0 : basaltKvFloor(base.context, model.kv_pool ?? 16384),
     ...Object.fromEntries(['prefill_cpu_share', 'pool_workers', 'pool_affinity', 'mtp_window', 'ple_inflight', 'adapt_swaps'].filter(key => model[key] !== undefined).map(key => [key, model[key]])),
     vram_reserve_mib: Math.max(256, model.vram_reserve_mib || 512), ...base.values };
   if (['llama.cpp', 'ollama', 'koboldcpp', 'powerinfer'].includes(engine)) base.threads ??= config.threads ?? 4;
@@ -115,8 +116,19 @@ export function tuningCandidates(model, args, engineManager, recommendEngine) {
     base.values.kv = requested.values?.kv ?? requested.kv ?? base.values.kv;
     delete base.kv;
   }
-  const basaltKvPrecisions = (args.kvMinimumBits ?? model.autotune_kv_min_bits) === 4 ? ['nvfp4', 'int8', 'fp16'] : ['int8', 'fp16'];
-  if (isBasaltFamily(engine) && !basaltKvPrecisions.includes(base.values.kv)) { base.values.kv = 'int8'; kvFloorApplied = true; }
+  const minimumKvBits = (args.kvMinimumBits ?? model.autotune_kv_min_bits) === 4 ? 4 : 8;
+  const knownKvBits = { nvfp4: 4, k8v5: 4, fp8: 8, int8: 8, fp16: 16, f32: 32 };
+  const basaltKvPrecisions = Array.isArray(model.kvFormats) && model.kvFormats.length
+    ? model.kvFormats.filter(kv => knownKvBits[kv] >= minimumKvBits)
+    : [...(minimumKvBits === 4 ? ['nvfp4'] : []), ...(base.values?.kv === 'fp8' ? ['fp8'] : []), 'int8', 'fp16'];
+  if (isBasaltFamily(engine) && !basaltKvPrecisions.includes(base.values.kv)) {
+    if (!basaltKvPrecisions.length) throw new Error('此模型没有满足所选精度下限的 KV 格式。');
+    base.values.kv = Array.isArray(model.kvFormats)
+      ? compatibleBasaltKv(base.values.kv, { supported: basaltKvPrecisions, default: model.kvFormats[0] }) ?? basaltKvPrecisions[0]
+      : basaltKvPrecisions.includes('int8') ? 'int8' : basaltKvPrecisions[0]; kvFloorApplied = true;
+  }
+  const unsupported = new Set(model.unsupportedTuningFields ?? []);
+  if (isBasaltFamily(engine)) for (const key of unsupported) delete base.values[key];
   if (engine === 'strata' && !['fp8', 'int8', 'fp16'].includes(base.kv)) { base.kv = 'fp8'; kvFloorApplied = true; }
   if (engine === 'llama.cpp') {
     for (const key of ['cacheK', 'cacheV']) if (!['q8_0', 'f16'].includes(base[key])) { base[key] = 'q8_0'; kvFloorApplied = true; }
@@ -124,6 +136,7 @@ export function tuningCandidates(model, args, engineManager, recommendEngine) {
   const baselineLabel = kvFloorApplied ? '当前设置（KV 精度提升至 8 位下限）' : '当前设置';
   const candidates = [{ ...base, label: baselineLabel }], seen = new Set([candidateKey(base)]);
   const add = (patch, label) => {
+    if (isBasaltFamily(engine) && Object.keys(patch.values ?? {}).some(key => unsupported.has(key))) return;
     const candidate = { ...base, ...patch, values: { ...base.values, ...(patch.values ?? {}) }, label };
     if (isBasaltFamily(engine) && Number(candidate.values.vram_reserve_mib) < 256) return;
     // A QSA streaming window cannot resolve below its native 20,480-cell floor.

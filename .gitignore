@@ -17,3 +17,14 @@
 .env.*
 .git-credentials
 github-token.txt
+
+# Local generated and private files
+**/node_modules/
+**/target/
+**/.venv/
+**/__pycache__/
+*.dpapi
+*.pfx
+*.p12
+*.private.json
+*.secret.json

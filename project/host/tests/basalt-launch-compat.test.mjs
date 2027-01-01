@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createBasaltLaunchAdapter } from '../server/basalt-launch-compat.mjs';
+import { createBasaltLaunchAdapter, applyBasaltLaunchValues } from '../server/basalt-launch-compat.mjs';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:net';
 import { buildBasaltArgs, basaltStartupFailure, createNativeControl, requestedBasaltFlags } from '../server/basalt-control.mjs';
@@ -15,12 +15,13 @@ const native = '--model --help --gpu-plan --serve --gpu --kv --kv-pool --max-con
 const server = '--model --host --port --alias --vision --fit-max-tokens --reasoning-effort --answer-room --gpu --max-running --kv-pool --help';
 const failure = message => Object.assign(new Error(message), { code: 2, stdout: '', stderr: `basalt: error: ${message}\nusage ...` });
 const input = (overrides = {}) => ({ executable: 'basalt.exe', model, generatedArgs: buildBasaltArgs(model, { vision: 'no' }, 18521), ...overrides });
-function rig({ reject = ['--prefill', '--ple-row-cache'], nativeFlags = native, serverFlags = server } = {}) {
+function rig({ reject = ['--prefill', '--ple-row-cache'], nativeFlags = native, serverFlags = server, kvFormats = ['nvfp4', 'int8', 'fp16'] } = {}) {
   const calls = [];
   const run = async (_exe, args, options) => {
     calls.push({ args, options });
     if (args[0] === '--list-flags') return { stdout: nativeFlags };
     if (args[0] === 'serve') return { stdout: serverFlags };
+    if (args.includes('__aibox_capability_probe__')) throw failure(`--kv __aibox_capability_probe__: invalid value; accepted: ${kvFormats.map((v, i) => v + (i === 0 ? ' (default)' : '')).join(', ')}`);
     assert.equal(args[0], '--model');
     assert.equal(args[2], '--gpu-plan');
     assert.equal(args.at(-1), '--help');
@@ -48,6 +49,29 @@ test('Muse Glimmer removes architecture-specific defaults, retaining context, nv
   assert.equal(result.args[1], model.path);
   assert.ok(calls.every(call => call.options.windowsHide && call.options.timeout === 20000));
   assert.ok(result.notes[0].includes('museglimmer'));
+});
+
+test('architecture KV choices are negotiated before launch and applied to planner/real ports and custom equals flags', async () => {
+  const { adapt } = rig({ kvFormats: ['fp8', 'int8'] });
+  const source = input({ model: { ...model, architecture: 'mistral5' }, extraArgs: ['--kv=nvfp4'] });
+  const result = await adapt(source);
+  assert.equal(result.valueOverrides.kv, 'fp8');
+  assert.deepEqual(result.kvFormats.supported, ['fp8', 'int8']);
+  assert.match(result.notes.join('\n'), /nvfp4.*fp8/);
+  assert.equal(result.args.at(-1), 'fp8');
+  const real = applyBasaltLaunchValues(buildBasaltArgs(model, {}, 19999).concat('--kv=nvfp4'), result);
+  assert.equal(real[real.indexOf('--port') + 1], '19999');
+  assert.equal(real[real.indexOf('--max-context') + 1], '262144');
+  assert.ok(!real.includes('nvfp4') && !real.includes('--kv=nvfp4'));
+});
+
+test('unsupported tuning KV is rejected and the regular-load cache cannot bypass strict checks', async () => {
+  const { adapt } = rig({ kvFormats: ['fp8', 'int8'] });
+  assert.equal((await adapt(input())).valueOverrides.kv, 'fp8');
+  await assert.rejects(adapt(input({ allowKvFallback: false })), /不支持 KV 精度 nvfp4/);
+  await assert.rejects(adapt(input({ strictFlags: ['--kv'] })), /不支持 KV 精度 nvfp4/);
+  const higher = buildBasaltArgs(model, { values: { kv: 'fp16' } }, 18521);
+  await assert.rejects(adapt(input({ generatedArgs: higher })), /不支持 KV 精度 fp16/);
 });
 
 test('Qwen keeps its required prefill, PLE, draft and context options', async () => {
@@ -169,7 +193,7 @@ test('the controller launches adapted arguments, keeps saved defaults and leaves
   writeFileSync(join(root, 'basalt-models.json'), JSON.stringify({ models: [{ ...model, id: 'muse', name: 'Muse', path: pack,
     prefill: 8192, ple_row_cache: 65536, vision_default: false, extra_args: '--api-key "test secret"' }], engine: pack,
     preferences: { modelPort: port } }));
-  const { run } = rig(); let launched, child, rejectKv = false, launches = 0;
+  const { run } = rig({ kvFormats: ['fp8', 'int8'], nativeFlags: native + ' --expert-cache --conversation-cache-page-lock' }); let launched, child, rejectKv = false, launches = 0;
   const controller = createNativeControl({ directory: root,
     runCommand: (exe, args, options) => {
       if (rejectKv && args.includes('--model')) throw failure('unknown argument: --kv');
@@ -190,13 +214,24 @@ test('the controller launches adapted arguments, keeps saved defaults and leaves
   const first = await finish(controller.operation('load', { model: 'muse', context: 262144, vision: 'no' }));
   assert.equal(first.state, 'done', first.error);
   assert.ok(!launched.includes('--prefill')); assert.ok(!launched.includes('--ple-row-cache'));
+  assert.equal(launched[launched.indexOf('--kv') + 1], 'fp8');
+  assert.equal(controller.models()[0].kv, 'nvfp4');
   assert.equal(controller.models()[0].prefill, 8192);
   assert.equal(controller.models()[0].ple_row_cache, 65536);
   assert.equal(controller.state().instances[0].launchCompatibility.verified, true);
+  assert.equal(controller.state().instances[0].launchCompatibility.valueOverrides.kv, 'fp8');
+  const fields = await controller.modelCapabilities('muse', 'basalt');
+  assert.deepEqual(fields.fields.find(f => f.id === 'kv').choices, ['fp8', 'int8']);
+  const saved = controller.save('muse', { values: { kv: 'fp8', conversation_cache_mib: 1024, conversation_cache_page_lock: 'off', expert_cache: 400 }, base: { kv: 'nvfp4' } });
+  assert.equal(saved.values.kv, 'fp8');
+  const settingsArgs = buildBasaltArgs(controller.models()[0], {}, port);
+  assert.equal(settingsArgs[settingsArgs.indexOf('--conversation-cache-mib') + 1], '1024');
+  assert.equal(settingsArgs[settingsArgs.indexOf('--conversation-cache-page-lock') + 1], 'off');
+  assert.equal(settingsArgs[settingsArgs.indexOf('--expert-cache') + 1], '400');
   assert.ok(!JSON.stringify(controller.state().instances).includes('test secret'));
   const before = controller.state().instances[0].id;
   rejectKv = true;
-  const second = await finish(controller.operation('load', { model: 'muse', context: 262144, values: { kv: 'fp16' }, vision: 'no' }));
+  const second = await finish(controller.operation('load', { model: 'muse', context: 262144, values: { kv: 'int8' }, vision: 'no' }));
   assert.equal(second.state, 'error'); assert.match(second.error, /--kv/);
   assert.equal(controller.state().instances[0].id, before);
   assert.equal(child.exitCode, null); assert.equal(launches, 1);

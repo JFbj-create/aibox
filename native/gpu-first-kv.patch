@@ -1,0 +1,1967 @@
+diff --git a/include/basalt/core/vmm.hpp b/include/basalt/core/vmm.hpp
+index b109556..a9f0fa0 100644
+--- a/include/basalt/core/vmm.hpp
++++ b/include/basalt/core/vmm.hpp
+@@ -36,6 +36,9 @@ bool supported();
+ uint64_t granularity();
+ /// The minimum host allocation granularity on the current device, or 0 without host VMM.
+ uint64_t host_granularity();
++/// Backs an existing aligned range with system RAM, accessible by the current GPU through device APIs.
++/// CPU access is not granted: the range may also contain device pages. The handle is released by unmap.
++unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* oom = nullptr);
+ /// Whether GPU `dev` can be given access to host VMM memory.
+ bool host_mappable(int dev);
+ /// CUDA-pinned system memory accessible to the CPU, the current GPU, and (when `all_devices` is true) every other GPU
+@@ -43,6 +46,10 @@ bool host_mappable(int dev);
+ /// Returns the padded mapping size for free_host; no portable registration is involved.
+ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true);
+ void free_host(uint8_t* ptr, uint64_t mapped);
++void free_host(uint8_t* ptr, uint64_t mapped, uint64_t reserved);
++/// Releases whole backing pieces from the tail, leaving the address range reserved. Returns the backed prefix.
++uint64_t trim_host(uint8_t* ptr, uint64_t mapped, uint64_t keep);
++inline constexpr uint64_t host_piece_bytes = 2ull << 30;
+ /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
+ /// default); null on failure.
+ uint8_t* reserve(uint64_t bytes, uint64_t align = 0);
+diff --git a/src/core/vmm.cpp b/src/core/vmm.cpp
+index 3739510..dc63bdf 100644
+--- a/src/core/vmm.cpp
++++ b/src/core/vmm.cpp
+@@ -175,12 +175,61 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
+     return reinterpret_cast<uint8_t*>(p);
+ }
+ 
++unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* oom) {
++    if (oom) *oom = false;
++    CUmemAllocationProp prop{};
++    size_t gran = 0;
++    if (!va || !bytes || !host_prop(prop, gran) || bytes % gran || (uintptr_t) va % gran) return 0;
++    const Fns& v = fns();
++    CUmemGenericAllocationHandle h = 0;
++    const CUresult created = v.create(&h, bytes, &prop, 0);
++    if (created != CUDA_SUCCESS) {
++        if (oom) *oom = created == CUDA_ERROR_OUT_OF_MEMORY;
++        basalt::log::warn("basalt memory", "host KV allocation of %llu MiB refused: %s (%d)",
++                          (unsigned long long) (bytes >> 20), error_name(created), (int) created);
++        return 0;
++    }
++    const auto p = reinterpret_cast<CUdeviceptr>(va);
++    const CUresult mapped = v.map(p, bytes, 0, h, 0);
++    if (mapped != CUDA_SUCCESS) {
++        if (oom) *oom = mapped == CUDA_ERROR_OUT_OF_MEMORY;
++        v.release(h);
++        basalt::log::warn("basalt memory", "host KV mapping refused: %s (%d)", error_name(mapped), (int) mapped);
++        return 0;
++    }
++    CUmemAccessDesc access{};
++    access.location = {CU_MEM_LOCATION_TYPE_DEVICE, current_device()};
++    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++    if (v.set_access(p, bytes, &access, 1) != CUDA_SUCCESS) {
++        v.unmap(p, bytes);
++        v.release(h);
++        return 0;
++    }
++    return h;
++}
++
+ void free_host(uint8_t* ptr, uint64_t mapped) {
++    free_host(ptr, mapped, mapped);
++}
++
++void free_host(uint8_t* ptr, uint64_t mapped, uint64_t reserved) {
+     if (!ptr) return;
+     auto p = reinterpret_cast<CUdeviceptr>(ptr);
+     for (uint64_t off = 0; off < mapped; off += kHostPieceBytes)
+         fns().unmap(p + off, std::min<uint64_t>(kHostPieceBytes, mapped - off));
+-    fns().address_free(p, mapped);
++    fns().address_free(p, reserved);
++}
++
++uint64_t trim_host(uint8_t* ptr, uint64_t mapped, uint64_t keep) {
++    if (!ptr || keep >= mapped) return mapped;
++    const auto p = reinterpret_cast<CUdeviceptr>(ptr);
++    uint64_t remaining = mapped;
++    while (remaining > keep) {
++        const uint64_t at = (remaining - 1) / kHostPieceBytes * kHostPieceBytes;
++        if (at < keep || fns().unmap(p + at, remaining - at) != CUDA_SUCCESS) break;
++        remaining = at;
++    }
++    return remaining;
+ }
+ 
+ uint8_t* reserve(uint64_t bytes, uint64_t align) {
+diff --git a/include/basalt/core/elastic_array.hpp b/include/basalt/core/elastic_array.hpp
+index d3e7585..06721d3 100644
+--- a/include/basalt/core/elastic_array.hpp
++++ b/include/basalt/core/elastic_array.hpp
+@@ -30,6 +30,15 @@ public:
+     /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
+     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
+     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
++    /// Extends the same range with RAM pages, without moving its existing GPU pages. No allocation beyond live RAM.
++    bool ensure_host(uint64_t bytes, uint64_t keep_free, std::string& err);
++    uint64_t host_bytes() const;
++    uint64_t device_reclaimable(uint64_t bytes = 0) const;
++    /// Promotes whole RAM extents into at most `budget` bytes of GPU backing; addresses and contents stay fixed.
++    uint64_t promote(uint64_t budget, std::string& err);
++    /// Moves whole device extents toward `budget` bytes at an idle boundary, preserving addresses and every byte.
++    /// The last indivisible extent may exceed the target; the returned byte count is authoritative.
++    uint64_t demote(uint64_t budget, uint64_t host_reserve, std::string& err);
+     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
+     uint64_t growth(uint64_t bytes) const;
+     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
+diff --git a/src/core/elastic_array.cpp b/src/core/elastic_array.cpp
+index 029a3f6..4a88b2c 100644
+--- a/src/core/elastic_array.cpp
++++ b/src/core/elastic_array.cpp
+@@ -4,20 +4,34 @@
+ #include "basalt/core/device.hpp"
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/core/vmm.hpp"
++#include "basalt/platform/memory.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+ #include <limits>
++#include <mutex>
++#include <unordered_set>
+ 
+ namespace basalt::core {
+ 
+ namespace {
++std::mutex host_maps_mutex;
++std::unordered_set<const uint8_t*> host_maps;
++bool host_mapping(const uint8_t* address) {
++    const std::lock_guard<std::mutex> lock(host_maps_mutex);
++    return host_maps.find(address) != host_maps.end();
++}
++void forget_host_mapping(const uint8_t* address) {
++    const std::lock_guard<std::mutex> lock(host_maps_mutex);
++    host_maps.erase(address);
++}
+ // The new bytes are zero before any other stream can read them.
+-bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
++cudaError_t clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
+     const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, stream);
+-    idle = cudaStreamSynchronize(stream) == cudaSuccess;
+-    return clear == cudaSuccess && idle;
++    const cudaError_t sync = cudaStreamSynchronize(stream);
++    idle = sync == cudaSuccess;
++    return clear != cudaSuccess ? clear : sync;
+ }
+ }  // namespace
+ 
+@@ -30,10 +44,10 @@ ElasticArray::~ElasticArray() {
+     }
+     if (cudaDeviceSynchronize() != cudaSuccess) return;
+     for (const Extent& e : extents_) {
+-        if (reservoir_) {
++        if (reservoir_ && !host_mapping(base_ + e.off)) {
+             if (vmm::unmap_only(base_ + e.off, e.bytes)) reservoir_->give(e.handle);
+         } else {
+-            vmm::unmap(base_ + e.off, e.bytes, e.handle);
++            if (vmm::unmap(base_ + e.off, e.bytes, e.handle)) forget_host_mapping(base_ + e.off);
+         }
+     }
+     if (!borrowed_) vmm::release_range(base_, reserved_);
+@@ -70,7 +84,7 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
+         return false;
+     }
+     bool idle = false;
+-    if (!clear_extent(p, bytes, idle)) {
++    if (clear_extent(p, bytes, idle) != cudaSuccess) {
+         if (idle) cudaFree(p);
+         (void) cudaGetLastError();
+         err = "cannot initialize the array";
+@@ -177,16 +191,212 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err,
+         done += chunk;
+     }
+     bool idle = false;
+-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
++    const cudaError_t cleared = clear_extent(base_ + start, n, idle, (cudaStream_t) stream);
++    if (cleared != cudaSuccess) {
+         if (!idle) unusable_ = true;
+         else undo();
+-        err = "cannot initialize the array's new backing";
++        out_of_memory_ = idle && cleared == cudaErrorMemoryAllocation;
++        err = std::string("cannot initialize the array's new backing: ") + cudaGetErrorString(cleared);
+         return false;
+     }
+     backed_ = want;
+     return true;
+ }
+ 
++uint64_t ElasticArray::host_bytes() const {
++    uint64_t n = 0;
++    const std::lock_guard<std::mutex> lock(host_maps_mutex);
++    for (const Extent& e : extents_) if (host_maps.find(base_ + e.off) != host_maps.end()) n += e.bytes;
++    return n;
++}
++
++uint64_t ElasticArray::device_reclaimable(uint64_t bytes) const {
++    if (unusable_ || plain_ || !base_) return 0;
++    uint64_t n = 0;
++    const std::lock_guard<std::mutex> lock(host_maps_mutex);
++    for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it)
++        if (host_maps.find(base_ + it->off) == host_maps.end()) n += it->bytes;
++    return n;
++}
++
++bool ElasticArray::ensure_host(uint64_t bytes, uint64_t keep_free, std::string& err) {
++    out_of_memory_ = false;
++    if (unusable_ || !base_ || plain_ || bytes > reserved_) {
++        err = "the array cannot extend into host memory";
++        return false;
++    }
++    if (bytes <= backed_) return true;
++    const OnDevice on(device_);
++    const uint64_t hg = vmm::host_granularity();
++    const uint64_t n = growth(bytes);
++    if (!hg || gran_ % hg || backed_ % hg || n % hg) {
++        err = "host VMM is unavailable for the array's granularity";
++        return false;
++    }
++    const uint64_t available = basalt::platform::available_memory();
++    if (keep_free > available || n > available - keep_free) {
++        out_of_memory_ = true;
++        err = "not enough physical RAM for new KV pages above the system reserve";
++        return false;
++    }
++    const uint64_t start = backed_;
++    const size_t first = extents_.size();
++    const auto undo = [&] {
++        while (extents_.size() > first) {
++            const Extent& e = extents_.back();
++            if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) { unusable_ = true; return; }
++            forget_host_mapping(base_ + e.off);
++            extents_.pop_back();
++        }
++    };
++    const uint64_t chunk_max = reservoir_ ? gran_ : std::max<uint64_t>(step_, 8ull << 20);
++    for (uint64_t done = 0; done < n;) {
++        const uint64_t chunk = std::min(n - done, chunk_max);
++        const auto h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
++        if (!h) { undo(); err = out_of_memory_ ? "not enough host-mappable RAM for new KV pages" : "cannot map new KV pages in physical RAM"; return false; }
++        extents_.push_back({start + done, chunk, h});
++        {
++            const std::lock_guard<std::mutex> lock(host_maps_mutex);
++            host_maps.insert(base_ + start + done);
++        }
++        done += chunk;
++    }
++    bool idle = false;
++    const cudaError_t cleared = clear_extent(base_ + start, n, idle);
++    if (cleared != cudaSuccess) {
++        if (!idle) unusable_ = true;
++        else undo();
++        out_of_memory_ = idle && cleared == cudaErrorMemoryAllocation;
++        err = std::string("cannot initialize the array's host backing: ") + cudaGetErrorString(cleared);
++        return false;
++    }
++    backed_ = start + n;
++    return true;
++}
++
++uint64_t ElasticArray::promote(uint64_t budget, std::string& err) {
++    if (unusable_ || plain_ || !base_ || budget < gran_) return 0;
++    const OnDevice on(device_);
++    struct Move {
++        Extent* extent;
++        uint8_t* temporary;
++        unsigned long long device;
++    };
++    std::vector<Move> pending;
++    uint64_t planned = 0;
++    cudaError_t copy_error = cudaSuccess;
++    const auto give = [&](unsigned long long h) { if (reservoir_) reservoir_->give(h); else vmm::release(h); };
++    for (auto it = extents_.rbegin(); it != extents_.rend(); ++it) {
++        Extent& e = *it;
++        if (e.bytes > budget - planned || !host_mapping(base_ + e.off)) continue;
++        if (reservoir_ && e.bytes != reservoir_->granule()) continue;
++        uint8_t* const temp = vmm::reserve(e.bytes, gran_);
++        if (!temp) break;
++        bool oom = false;
++        const auto h = reservoir_ ? reservoir_->take(&oom) : vmm::create(e.bytes, &oom);
++        if (!h) { vmm::release_range(temp, e.bytes); break; }
++        if (!vmm::map_handle(temp, e.bytes, h)) { give(h); vmm::release_range(temp, e.bytes); break; }
++        pending.push_back({&e, temp, h});
++        planned += e.bytes;
++        copy_error = cudaMemcpyAsync(temp, base_ + e.off, e.bytes, cudaMemcpyDeviceToDevice);
++        if (copy_error != cudaSuccess || planned == budget) break;
++    }
++    if (pending.empty()) return 0;
++    // All copies finish together before any original address changes its backing.
++    const auto idle = cudaDeviceSynchronize();
++    if (idle != cudaSuccess) {
++        unusable_ = true;
++        err = "waiting for host KV promotion failed";
++        return 0;
++    }
++    const auto cleanup = [&] {
++        for (Move& m : pending) {
++            if (m.temporary) {
++                if (!vmm::unmap_only(m.temporary, m.extent->bytes)) { unusable_ = true; continue; }
++                vmm::release_range(m.temporary, m.extent->bytes);
++                m.temporary = nullptr;
++            }
++            if (m.device) { give(m.device); m.device = 0; }
++        }
++    };
++    if (copy_error != cudaSuccess) {
++        err = "copying host KV pages to GPU failed";
++        cleanup();
++        return 0;
++    }
++    uint64_t moved = 0;
++    for (Move& m : pending) {
++        Extent& e = *m.extent;
++        if (!vmm::unmap_only(m.temporary, e.bytes)) {
++            unusable_ = true; err = "the promotion's temporary mapping stayed mapped"; break;
++        }
++        vmm::release_range(m.temporary, e.bytes);
++        m.temporary = nullptr;
++        if (!vmm::unmap_only(base_ + e.off, e.bytes)) { err = "the original host KV pages stayed mapped"; break; }
++        if (!vmm::map_handle(base_ + e.off, e.bytes, m.device)) {
++            if (!vmm::map_handle(base_ + e.off, e.bytes, e.handle)) {
++                unusable_ = true;
++                err = "the original KV mapping could not be restored";
++            }
++            break;
++        }
++        vmm::release(e.handle);
++        e.handle = m.device;
++        m.device = 0;
++        forget_host_mapping(base_ + e.off);
++        moved += e.bytes;
++    }
++    cleanup();
++    return moved;
++}
++
++uint64_t ElasticArray::demote(uint64_t budget, uint64_t host_reserve, std::string& err) {
++    if (unusable_ || plain_ || !base_ || budget == 0) return 0;
++    const OnDevice on(device_);
++    const cudaError_t ready = cudaDeviceSynchronize();
++    if (ready != cudaSuccess) {
++        err = std::string("waiting to move GPU KV pages failed: ") + cudaGetErrorString(ready);
++        return 0;
++    }
++    uint64_t moved = 0;
++    // Keep the recent, still-growing end resident for the next decode window.
++    for (Extent& e : extents_) {
++        if (host_mapping(base_ + e.off)) continue;
++        if (reservoir_ && reservoir_->owned_pages() <= reservoir_->floor_pages()) break;
++        const uint64_t available = basalt::platform::available_memory();
++        if (host_reserve > available || e.bytes > available - host_reserve) break;
++        uint8_t* const temp = vmm::reserve(e.bytes, gran_);
++        if (!temp) break;
++        bool oom = false;
++        const auto h = vmm::map_host(temp, e.bytes, &oom);
++        if (!h) { vmm::release_range(temp, e.bytes); break; }
++        const auto copy = cudaMemcpyAsync(temp, base_ + e.off, e.bytes, cudaMemcpyDeviceToDevice);
++        const auto idle = cudaDeviceSynchronize();
++        if (copy != cudaSuccess || idle != cudaSuccess) {
++            if (idle == cudaSuccess && vmm::unmap(temp, e.bytes, h)) vmm::release_range(temp, e.bytes);
++            else unusable_ = true;
++            err = std::string("copying GPU KV pages to RAM failed: ") + cudaGetErrorString(copy != cudaSuccess ? copy : idle);
++            return moved;
++        }
++        if (!vmm::unmap_only(temp, e.bytes)) { unusable_ = true; err = "the demotion's temporary mapping stayed mapped"; return moved; }
++        vmm::release_range(temp, e.bytes);
++        if (!vmm::unmap_only(base_ + e.off, e.bytes)) { vmm::release(h); err = "the original GPU KV pages stayed mapped"; return moved; }
++        if (!vmm::map_handle(base_ + e.off, e.bytes, h)) {
++            if (!vmm::map_handle(base_ + e.off, e.bytes, e.handle)) {
++                unusable_ = true; err = "the original GPU KV mapping could not be restored"; return moved;
++            }
++            vmm::release(h);
++            break;
++        }
++        if (reservoir_) reservoir_->give(e.handle); else vmm::release(e.handle);
++        e.handle = h;
++        { const std::lock_guard<std::mutex> lock(host_maps_mutex); host_maps.insert(base_ + e.off); }
++        moved += e.bytes;
++        if (moved >= budget) break;
++    }
++    return moved;
++}
++
+ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& res) {
+     const uint64_t pages = n / gran_;
+     if (keep_free > 0) {   // only the pages the floor cannot give are new device memory
+@@ -234,10 +444,12 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
+         extents_.push_back({start + i * gran_, gran_, h});
+     }
+     bool idle = false;
+-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
++    const cudaError_t cleared = clear_extent(base_ + start, n, idle, (cudaStream_t) stream);
++    if (cleared != cudaSuccess) {
+         if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
+         else undo();
+-        err = "cannot initialize the array's new backing";
++        out_of_memory_ = idle && cleared == cudaErrorMemoryAllocation;
++        err = std::string("cannot initialize the array's new backing: ") + cudaGetErrorString(cleared);
+         return false;
+     }
+     backed_ = start + n;
+@@ -260,11 +472,13 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
+     }
+     while (!extents_.empty() && extents_.back().off >= bytes) {
+         const Extent& e = extents_.back();
+-        if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
++        const bool host = host_mapping(base_ + e.off);
++        if (reservoir_ && !host ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
+             unusable_ = true;
+             break;
+         }
+-        if (reservoir_) reservoir_->give(e.handle);
++        if (reservoir_ && !host) reservoir_->give(e.handle);
++        if (host) forget_host_mapping(base_ + e.off);
+         extents_.pop_back();
+     }
+     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);
+diff --git a/include/basalt/models/qwen4exp/decode/kv_arena.hpp b/include/basalt/models/qwen4exp/decode/kv_arena.hpp
+index 621d0d6..8ab4057 100644
+--- a/include/basalt/models/qwen4exp/decode/kv_arena.hpp
++++ b/include/basalt/models/qwen4exp/decode/kv_arena.hpp
+@@ -51,6 +51,9 @@ public:
+     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
+     /// instead of zeroed, as far as `bytes` reaches.
+     void set_contents(size_t i, std::vector<uint8_t> bytes);
++    /// Indexer tables and lookup state stay on device even when the larger K/V arrays grow into RAM.
++    void set_device_only(size_t i);
++    uint64_t device_growth(int64_t cells) const;
+     /// `map` splits each array's new backing at the grid lines of `cells` cells (0: one mapping per call), so a mapping
+     /// starts on a grid line or where an earlier `map` stopped; `unmap` gives back every mapping that starts at or above
+     /// its cut, however few calls backed it.
+@@ -77,6 +80,9 @@ public:
+     static uint64_t map_granularity();
+     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
+     uint64_t mapped_bytes() const;
++    uint64_t host_bytes() const;
++    uint64_t promote(uint64_t budget, std::string& err);
++    uint64_t demote(uint64_t budget, uint64_t host_reserve, std::string& err);
+     /// The bytes array `i` has backed now.
+     uint64_t mapped_bytes(size_t i) const { return i < arrays_.size() ? arrays_[i].mapped() : 0; }
+     /// The address granularity ranges are reserved and backed in.
+@@ -89,6 +95,7 @@ public:
+     /// legacy stream before this returns, so a fresh page reads as a page a fresh session zeroed.  On failure what was
+     /// mapped stays and `err` says why.
+     bool map(int64_t cells, std::string& err);
++    bool map_tiered(int64_t cells, std::string& err, uint64_t& gpu_budget, uint64_t host_reserve);
+     /// Gives back the backing past the first `cells` cells, as far as whole mappings allow (a mapping that also holds
+     /// cells below `cells` stays).  Waits for the device first.
+     bool unmap(int64_t cells, std::string& err);
+@@ -96,6 +103,7 @@ public:
+     uint64_t unmap_bytes(int64_t cells) const;
+ 
+ private:
++    bool map_impl(int64_t cells, std::string& err, uint64_t* gpu_budget, uint64_t host_reserve);
+     struct Extent { uint64_t off, bytes; };   // one mapping: what a `map` backed up to a grid line, the unit `unmap` gives back
+     struct Array {
+         std::unique_ptr<ElasticArray> range;   // the address range and its backing
+diff --git a/src/models/qwen4exp/decode/kv_arena.cpp b/src/models/qwen4exp/decode/kv_arena.cpp
+index d0ad0de..b56ce2f 100644
+--- a/src/models/qwen4exp/decode/kv_arena.cpp
++++ b/src/models/qwen4exp/decode/kv_arena.cpp
+@@ -1,6 +1,7 @@
+ // src/models/qwen4exp/decode/kv_arena.cpp - the elastic KV pools.  Read the header first.
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/gpu_mem_info.hpp"
++#include "basalt/core/kv_placement.hpp"
+ #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+ #include "basalt/core/vmm.hpp"   // only what the layout rounds to: the ranges are core::ElasticArray
+ 
+@@ -9,10 +10,18 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <utility>
++#include <unordered_set>
++#include <mutex>
+ 
+ namespace basalt::core {
+ 
+ namespace {
++std::mutex device_arrays_mutex;
++std::unordered_set<const ElasticArray*> device_arrays;
++bool device_only(const ElasticArray* p) {
++    const std::lock_guard<std::mutex> lock(device_arrays_mutex);
++    return device_arrays.find(p) != device_arrays.end();
++}
+ // the cards' reservoirs by device (set while a start makes its sessions, on its one thread)
+ std::vector<KvReservoir*>& card_reservoirs() {
+     static std::vector<KvReservoir*> by_device;
+@@ -111,10 +120,27 @@ bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint
+ 
+ void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
+     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
++    set_device_only(i);
++}
++
++void KvArena::set_device_only(size_t i) {
++    if (i >= arrays_.size()) return;
++    const std::lock_guard<std::mutex> lock(device_arrays_mutex);
++    device_arrays.insert(arrays_[i].range.get());
++}
++
++uint64_t KvArena::device_growth(int64_t cells) const {
++    uint64_t bytes = 0;
++    for (const Array& a : arrays_) if (device_only(a.range.get())) bytes += a.range->growth(need(a, cells));
++    return bytes;
+ }
+ 
+ void KvArena::close() {
+     if (!arrays_.empty()) cudaDeviceSynchronize();
++    {
++        const std::lock_guard<std::mutex> lock(device_arrays_mutex);
++        for (const Array& a : arrays_) device_arrays.erase(a.range.get());
++    }
+     arrays_.clear();   // each range gives its backing back (to the reservoir, the pages it took from it)
+     cells_ = 0;
+     pages_ = 0;
+@@ -157,6 +183,21 @@ uint64_t KvArena::bytes_for(int64_t cells) const {
+     return b;
+ }
+ 
++uint64_t KvArena::host_bytes() const {
++    uint64_t b = 0;
++    for (const Array& a : arrays_) b += a.range->host_bytes();
++    return b;
++}
++
++uint64_t KvArena::promote(uint64_t budget, std::string& err) {
++    uint64_t moved = 0;
++    for (Array& a : arrays_) {
++        moved += a.range->promote(budget - moved, err);
++        if (!err.empty() || moved == budget) break;
++    }
++    return moved;
++}
++
+ uint64_t KvArena::grow_bytes(int64_t cells) const {
+     if (flat_) return 0;   // already backed
+     uint64_t b = 0;
+@@ -164,20 +205,75 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
+     return b;
+ }
+ 
+-bool KvArena::map(int64_t cells, std::string& err) {
+-    bool any = false;
++uint64_t KvArena::demote(uint64_t budget, uint64_t host_reserve, std::string& err) {
++    uint64_t moved = 0;
+     for (Array& a : arrays_) {
++        if (device_only(a.range.get())) continue;
++        moved += a.range->demote(budget - moved, host_reserve, err);
++        if (!err.empty() || moved >= budget) break;
++    }
++    return moved;
++}
++
++bool KvArena::map(int64_t cells, std::string& err) { return map_impl(cells, err, nullptr, 0); }
++
++bool KvArena::map_tiered(int64_t cells, std::string& err, uint64_t& gpu_budget, uint64_t host_reserve) {
++    return map_impl(cells, err, &gpu_budget, host_reserve);
++}
++
++bool KvArena::map_impl(int64_t cells, std::string& err, uint64_t* gpu_budget, uint64_t host_reserve) {
++    bool any = false;
++    std::vector<Array*> ordered;
++    for (Array& a : arrays_) if (!gpu_budget || device_only(a.range.get())) ordered.push_back(&a);
++    if (gpu_budget) for (Array& a : arrays_) if (!device_only(a.range.get())) ordered.push_back(&a);
++    uint64_t flexible = 0;
++    if (gpu_budget) for (const Array& a : arrays_) if (!device_only(a.range.get())) flexible += a.range->growth(need(a, cells));
++    for (Array* array : ordered) {
++        Array& a = *array;
+         const uint64_t want = need(a, cells);
++        const uint64_t own_flexible = !device_only(a.range.get()) ? a.range->growth(want) : 0;
++        uint64_t array_budget = gpu_budget && own_flexible ? kv_device_share(*gpu_budget, 0, 0, own_flexible, flexible, gran_) :
++                                gpu_budget ? *gpu_budget : 0;
+         for (uint64_t at = a.mapped(); at < want; at = a.mapped()) {
+             // this mapping ends at the first grid line past `at`; lines finer than a page are a page apart
+             uint64_t end = want;
+             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
+-            for (int64_t c = step; c > 0 && c < max_cells(); c += step)
+-                if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
++            if (step > 0 && step < max_cells()) {
++                // Each successive extent starts farther along the same monotone, page-rounded grid.
++                int64_t lo = 1, hi = (max_cells() - 1) / step;
++                while (lo <= hi) {
++                    const int64_t mid = lo + (hi - lo) / 2;
++                    const uint64_t boundary = need(a, mid * step);
++                    if (boundary > at) { end = std::min(end, boundary); hi = mid - 1; }
++                    else lo = mid + 1;
++                }
++            }
+             uint8_t* const base = a.range->data();
+             // the range backs [at, end) and zeroes it (a flat range is backed already: it is zeroed here)
+             std::string why;
+-            if (!flat_ && !a.range->ensure(end, 0, why, nullptr, reservoir_)) {
++            bool backed = flat_;
++            if (!flat_) {
++                if (!gpu_budget) backed = a.range->ensure(end, 0, why, nullptr, reservoir_);
++                else {
++                    if (device_only(a.range.get()) && end - at > *gpu_budget) {
++                        recount(); err = "not enough GPU backing for the KV indexer tables"; return false;
++                    }
++                    const uint64_t device_end = std::min(end, at + std::min(*gpu_budget, array_budget) / gran_ * gran_);
++                    const uint64_t before = a.range->backed();
++                    if (device_end > at && !a.range->ensure(device_end, 0, why, nullptr, reservoir_)) {
++                        if (!a.range->out_of_memory()) { recount(); err = why; return false; }
++                    }
++                    const uint64_t used = a.range->backed() - before;
++                    *gpu_budget -= std::min(*gpu_budget, used);
++                    array_budget -= std::min(array_budget, used);
++                    if (device_only(a.range.get()) && a.range->backed() < end) {
++                        recount(); err = "not enough GPU backing for the KV indexer tables"; return false;
++                    }
++                    backed = a.range->backed() >= end || a.range->ensure_host(end, host_reserve, why);
++                }
++            }
++            if (!backed) {
++                if (gpu_budget && a.range->usable()) a.range->trim(at, reservoir_);
+                 (void) cudaGetLastError();
+                 recount();
+                 if (!a.range->out_of_memory()) {
+@@ -186,7 +282,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
+                 }
+                 size_t fb = 0, tb = 0;
+                 (void) basalt::core::gpu_mem_info(&fb, &tb);
+-                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
++                err = gpu_budget ? why : std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
+                       std::to_string((end - at) >> 20) + " MiB wanted)";
+                 return false;
+             }
+@@ -200,6 +296,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
+             }
+             any = true;
+         }
++        if (gpu_budget) flexible -= own_flexible;
+     }
+     recount();
+     // the zeroing is ordered before work on any stream that follows
+@@ -241,7 +338,9 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
+     for (const Array& a : arrays_) {
+         const uint64_t want = need(a, cells);
+         // the same walk as `unmap`: from the back, while a mapping starts at or above the cut
+-        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
++        size_t keep = a.extents.size();
++        while (keep > 0 && a.extents[keep - 1].off >= want) --keep;
++        if (keep < a.extents.size()) b += a.range->device_reclaimable(a.extents[keep].off);
+     }
+     return b;
+ }
+diff --git a/include/basalt/models/qwen4exp/decode/session.hpp b/include/basalt/models/qwen4exp/decode/session.hpp
+index fb68adb..cfe5f79 100644
+--- a/include/basalt/models/qwen4exp/decode/session.hpp
++++ b/include/basalt/models/qwen4exp/decode/session.hpp
+@@ -134,6 +134,11 @@ uint64_t session_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64
+                                 int64_t cells);
+ /// The VRAM backing the session's elastic KV now (0 when it is not elastic).
+ uint64_t session_kv_mapped_bytes(const SessionState& s);
++uint64_t session_kv_host_bytes(const SessionState& s);
++uint64_t session_kv_device_growth(const SessionState& s, int64_t cells);
++uint64_t session_kv_promote(SessionState& s, uint64_t budget, std::string& err);
++uint64_t session_kv_demote(SessionState& s, uint64_t budget, uint64_t host_reserve, std::string& err);
++bool session_kv_map_tiered(SessionState& s, int64_t cells, uint64_t gpu_budget, uint64_t host_reserve, std::string& err);
+ bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
+ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
+ /// The bytes `session_kv_unmap(s, cells)` would release, over the same arenas.
+diff --git a/src/models/qwen4exp/decode/session.cpp b/src/models/qwen4exp/decode/session.cpp
+index 9b93518..f1acc86 100644
+--- a/src/models/qwen4exp/decode/session.cpp
++++ b/src/models/qwen4exp/decode/session.cpp
+@@ -5,6 +5,7 @@
+ #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+ #include "basalt/models/qwen4exp/kernels/mrope.hpp"
+ #include "basalt/core/progress.hpp"
++#include "basalt/core/kv_placement.hpp"
+ #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+ #include <algorithm>
+ 
+@@ -16,6 +17,7 @@
+ #include "basalt/models/qwen4exp/geometry.hpp"
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/platform/compiler.hpp"
++#include "basalt/platform/memory.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -299,11 +301,96 @@ uint64_t session_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64
+ uint64_t session_kv_mapped_bytes(const SessionState& s) {
+     uint64_t b = 0;
+     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+-        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->mapped_bytes();
+-    for (const KvArena* a : s.kv_extra) b += a->mapped_bytes();
++        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->mapped_bytes() - a->host_bytes();
++    for (const KvArena* a : s.kv_extra) b += a->mapped_bytes() - a->host_bytes();
+     return b;
+ }
+ 
++uint64_t session_kv_host_bytes(const SessionState& s) {
++    uint64_t b = 0;
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
++        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->host_bytes();
++    for (const KvArena* a : s.kv_extra) b += a->host_bytes();
++    return b;
++}
++
++uint64_t session_kv_device_growth(const SessionState& s, int64_t cells) {
++    uint64_t bytes = 0;
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
++        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) bytes += a->device_growth(cells);
++    for (const KvArena* a : s.kv_extra) bytes += a->device_growth(cells);
++    return bytes;
++}
++
++bool session_kv_map_tiered(SessionState& s, int64_t cells, uint64_t gpu_budget, uint64_t host_reserve, std::string& err) {
++    const uint64_t growth = session_kv_grow_bytes(s, cells);
++    const uint64_t ram = growth > gpu_budget ? growth - gpu_budget : 0;
++    const uint64_t available = basalt::platform::available_memory();
++    if (ram > 0 && (host_reserve > available || ram > available - host_reserve)) {
++        err = "not enough physical RAM for new KV pages above the system reserve";
++        return false;
++    }
++    std::vector<std::pair<KvArena*, int64_t>> prior;
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
++        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) prior.emplace_back(a, a->cells());
++    for (KvArena* a : s.kv_extra) prior.emplace_back(a, a->cells());
++    uint64_t required_gpu = 0;
++    for (const auto& [a, before] : prior) { (void) before; required_gpu += a->device_growth(cells); }
++    if (required_gpu > gpu_budget) {
++        err = "not enough GPU backing for the KV indexer tables: " + std::to_string(required_gpu >> 20) +
++              " MiB required, " + std::to_string(gpu_budget >> 20) + " MiB available";
++        return false;
++    }
++    uint64_t flexible = growth - required_gpu;
++    for (const auto& [a, before] : prior) {
++        (void) before;
++        const uint64_t own = a->device_growth(cells);
++        const uint64_t own_flexible = a->grow_bytes(cells) - own;
++        uint64_t available_gpu = kv_device_share(gpu_budget, required_gpu, own, own_flexible, flexible, a->granularity());
++        const uint64_t before_gpu = available_gpu;
++        const bool mapped = a->map_tiered(cells, err, available_gpu, host_reserve);
++        gpu_budget -= before_gpu - available_gpu;
++        required_gpu -= own;
++        flexible -= own_flexible;
++        if (mapped) continue;
++        // A refused grow must not strand RAM pages belonging to a prompt that never ran.
++        for (const auto& [arena, old_cells] : prior) {
++            std::string why;
++            if (!arena->unmap(old_cells, why)) err += "; restoring the previous KV backing failed: " + why;
++        }
++        return false;
++    }
++    return true;
++}
++
++uint64_t session_kv_promote(SessionState& s, uint64_t budget, std::string& err) {
++    uint64_t moved = 0;
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
++        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) {
++            moved += a->promote(budget - moved, err);
++            if (!err.empty() || moved == budget) return moved;
++        }
++    for (KvArena* a : s.kv_extra) {
++        moved += a->promote(budget - moved, err);
++        if (!err.empty() || moved == budget) break;
++    }
++    return moved;
++}
++
++uint64_t session_kv_demote(SessionState& s, uint64_t budget, uint64_t host_reserve, std::string& err) {
++    uint64_t moved = 0;
++    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
++        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) {
++            moved += a->demote(budget - moved, host_reserve, err);
++            if (!err.empty() || moved >= budget) return moved;
++        }
++    for (KvArena* a : s.kv_extra) {
++        moved += a->demote(budget - moved, host_reserve, err);
++        if (!err.empty() || moved >= budget) break;
++    }
++    return moved;
++}
++
+ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
+     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index f0096c9..6a3e3b9 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -321,6 +321,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+                         return 0;
+                     }
+                     ga->set_extent_cells(g_kv_elastic);
++                    if (pooled_rows) ga->set_device_only(stride.size() - 1);
+                     grp->arena = ga;
+                     grp->mul = grp->layers * per[0];
+                     grp->page_bytes = sizes;
+@@ -383,6 +384,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+             delete a;
+             return 0;
+         }
++        if (a != nullptr && !pooled_grouped) a->set_device_only(n_own);
+         if (share_rope == nullptr) {
+             a->set_contents(rope_at, std::move(rope_cos_host));
+             a->set_contents(rope_at + 1, std::move(rope_sin_host));
+diff --git a/src/models/qwen4exp/serve/kv.cpp b/src/models/qwen4exp/serve/kv.cpp
+index 414a82a..2e8ff64 100644
+--- a/src/models/qwen4exp/serve/kv.cpp
++++ b/src/models/qwen4exp/serve/kv.cpp
+@@ -6,12 +6,36 @@
+ #include "admission.hpp"
+ #include "engine.hpp"
+ #include "regrow_refill.hpp"
++#include "basalt/platform/memory.hpp"
+ 
+ #include <optional>
+ #include <thread>
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
++namespace {
++bool host_kv_supported() {
++    const uint64_t g = basalt::core::vmm::granularity();
++    const uint64_t h = basalt::core::vmm::host_granularity();
++    return g && h && g % h == 0;
++}
++
++uint64_t host_kv_reserve(int64_t mib) {
++    // Leave room for runtime and OS working sets instead of pinning the last free physical pages.
++    return (uint64_t) std::max<int64_t>(mib, 512) << 20;
++}
++
++int64_t host_kv_room(int64_t reserve_mib) {
++    const uint64_t available = basalt::platform::available_memory(), reserve = host_kv_reserve(reserve_mib);
++    return available > reserve ? (int64_t) (available - reserve) : 0;
++}
++}  // namespace
++
++int64_t Engine::pool_runtime_headroom() const {
++    return (int64_t) pool_graph_headroom(!bslot_ss.empty(), !turns &&
++        (slots_running_ > 1 || read_others_.load(std::memory_order_relaxed)));
++}
++
+ std::optional<int64_t> Engine::repro_budget(int side) const {
+     if (side <= 0) return repro_kv_budget_;
+     return (size_t) side <= stage_repro_kv_budget_.size() ? stage_repro_kv_budget_[(size_t) side - 1] : std::nullopt;
+@@ -121,7 +145,12 @@ int64_t Engine::cache_floor_slots_side(const KvSide& sd) {
+     if (!part) floor = cache_floor_slots();
+     else if (part->first >= 0) {
+         const basalt::core::OnDevice on(part->dev);
+-        floor = lend_floor_slots(*part, min_loan_chunk(), *sd.cache);
++        int64_t chunk = min_loan_chunk();
++        // Host-backed KV can grow without reducing every subsequent prompt to the smallest loan.
++        // Keep a useful automatic prompt workspace when this card supports an active RAM tier.
++        if (o.prefill_auto && stages.empty() && !o.reproducible && o.kv_resident == 0 && host_kv_supported())
++            chunk = std::max<int64_t>(chunk, std::min<int64_t>(chunk_full, 4096));
++        floor = lend_floor_slots(*part, chunk, *sd.cache);
+     }
+     // The victim quota's reserved slots (CUDA0's cache only) must survive reclaim: regrow restores only
+     // RAM-backed experts, so shrinking past them would lose the reserve the quota exists to keep.
+@@ -152,7 +181,7 @@ int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
+     const basalt::core::OnDevice on(sd.dev);
+     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
+     // the tail pays for any cell
+-    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
++    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_runtime_headroom());
+     if (sd.cache->segmented()) {
+         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+         const int64_t floor = floor_slots >= 0 ? floor_slots : cache_floor_slots_side(sd);
+@@ -160,7 +189,10 @@ int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
+                             sd.cache->mapped_bytes(), gran, std::min<int64_t>(floor, sd.cache->full_slots()),
+                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
+     }
+-    return std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
++    const bool host = stages.empty() && !o.reproducible && o.kv_resident == 0 && host_kv_supported();
++    // A private, safely reclaimable expert copy is not an immutable reservation against all future KV growth.
++    const int64_t reclaimable = host && srcp == &src ? (int64_t) src.reclaimable_ram_bytes() : 0;
++    return std::max<int64_t>(0, spare) + pool_floor_free(sd.idx) + (host ? host_kv_room(o.ram_reserve_mib) : 0) + reclaimable;
+ }
+ 
+ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
+@@ -172,6 +204,13 @@ basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap
+     const size_t sk = (size_t) sd.idx;
+     for (size_t b = 0; sk < bslot_ss.size() && b < bslot_ss[sk].size(); ++b)
+         if (bslot_ss[sk][b].get() != solo) sess.push_back(bslot_ss[sk][b].get());
++    // A pooled slot and the solo owner need different bytes per cell. Capacity starts with the cheaper slot;
++    // otherwise an unused solo owner's draft/rope storage can reject a prompt that an available slot can back.
++    std::stable_sort(sess.begin(), sess.end(), [](const auto* a, const auto* b) {
++        const long double ca = (long double) basalt::core::session_kv_bytes_for(*a, a->max_cells) / std::max<int64_t>(1, a->max_cells);
++        const long double cb = (long double) basalt::core::session_kv_bytes_for(*b, b->max_cells) / std::max<int64_t>(1, b->max_cells);
++        return ca < cb;
++    });
+     std::vector<int64_t> backed, max_cells;
+     for (const basalt::core::SessionState* s : sess) {
+         backed.push_back(basalt::core::session_kv_cells(*s));
+@@ -201,6 +240,20 @@ int64_t Engine::kv_ceiling() { return kv_ceiling_fit().cells; }
+ // the server's copy of the ceiling, sent again whenever it moves
+ void Engine::kv_ceiling_note() {
+     const int64_t n = kv_ceiling();
++    if (stages.empty() && !o.reproducible && o.kv_resident == 0 && host_kv_supported()) {
++        uint64_t gpu = basalt::core::session_kv_mapped_bytes(ss), host = basalt::core::session_kv_host_bytes(ss);
++        if (!bslot_ss.empty()) for (const auto& slot : bslot_ss[0]) if (slot.get() != &ss) {
++            gpu += basalt::core::session_kv_mapped_bytes(*slot);
++            host += basalt::core::session_kv_host_bytes(*slot);
++        }
++        std::printf("INFO kv_paging=1 kv_placement=gpu-first-host kv_gpu_mib=%llu kv_host_mib=%llu "
++                    "ram_experts_mib=%llu expert_cache_mib=%llu expert_cache_primary_mib=%llu expert_slots_primary=%lld\n",
++                    (unsigned long long) (gpu >> 20), (unsigned long long) (host >> 20),
++                    (unsigned long long) (src.active_resident_bytes() >> 20),
++                    (unsigned long long) (xcache.mapped_bytes() >> 20), (unsigned long long) (xcache.mapped_bytes() >> 20),
++                    (long long) xcache.slots());
++        std::fflush(stdout);
++    }
+     if (n < 0 || n == kv_ceiling_sent) return;
+     kv_ceiling_sent = n;
+     std::printf("INFO elastic_kv_ceiling=%lld\n", (long long) n);
+@@ -289,6 +342,8 @@ bool Engine::pipe_land(std::string& e) {
+ 
+ bool Engine::kv_drain(std::string& e) {
+     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
++    // The CPU worker must stop queuing copies before the GPU streams are drained and backing can move.
++    ba_join();
+     // the last window's batch commit lands before the cells move (its later stages launch at the settle)
+     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
+         return false;
+@@ -370,7 +425,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
+     }
+     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
+     const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
+-        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
++        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_runtime_headroom() + cushion);
+     if (room <= 0 && !owed) return true;
+     if (!pipe_land(e)) return false;
+     const int64_t before = xc.slots();
+@@ -562,6 +617,47 @@ bool Engine::peer_due_apply(std::string& e) {
+     return true;
+ }
+ 
++bool Engine::cache_shrink_side(const KvSide& sd, int64_t keep, std::string& e) {
++    auto& cache = *sd.cache;
++    if (sd.idx == 0 && kv_keep_routed && !move_routed_below(cache.slots_after_shrink(keep), "elastic KV", e)) return false;
++    if (!cache.shrink(keep, e)) return false;
++    const int64_t live = cache.slots();
++    std::vector<int32_t> off;
++    for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
++        if (host_res[i] >= live) {
++            sd.evicted->emplace_back((int32_t) i, host_res[i]);
++            host_res[i] = basalt::core::kNotResident;
++            off.push_back((int32_t) i);
++        }
++    {
++        const basalt::core::OnDevice on0(home_dev());
++        res_upload();
++        relend();
++    }
++    return sd.idx != 0 || peer_take(off, e);
++}
++
++// Called after kv_drain on a single card. Keep the requesting slot on the GPU until other slots are exhausted.
++template<class Slots>
++static uint64_t lend_kv_pages(Slots& slots, basalt::core::SessionState& solo,
++                              const basalt::core::SessionState* self, uint64_t bytes,
++                              uint64_t reserve, std::string& error) {
++    uint64_t moved = 0;
++    const auto take = [&](basalt::core::SessionState& state) {
++        if (moved >= bytes || !error.empty() || !basalt::core::session_kv_mapped_bytes(state)) return;
++        moved += basalt::core::session_kv_demote(state, bytes - moved, reserve, error);
++    };
++    basalt::core::SessionState* last = self == &solo ? &solo : nullptr;
++    if (!slots.empty()) for (const auto& slot : slots[0]) {
++        if (!slot || slot.get() == &solo) continue;
++        if (slot.get() == self) last = slot.get();
++        else take(*slot);
++    }
++    if (&solo != self) take(solo);
++    if (last) take(*last);
++    return moved;
++}
++
+ // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
+ // cache's last slots) - false with `e` empty when that is not enough
+ // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
+@@ -574,6 +670,28 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+     kv_short = false;
+     if (kv_floor <= 0) return true;
+     cells = std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);   // (a pool slot: what it asks)
++    const uint64_t requested_growth = basalt::core::session_kv_grow_bytes(s, cells);
++    if (requested_growth == 0) return true;
++    if (shrink && basalt::core::session_kv_host_bytes(s) > 0 && xc.slots() >= cache_floor_slots_side(sd)) {
++        const basalt::core::OnDevice on(sd.dev);
++        const int64_t free = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_runtime_headroom());
++        const uint64_t room = (uint64_t) std::max<int64_t>(0, free) + (uint64_t) std::max<int64_t>(0, pool_floor_free(sd.idx));
++        const uint64_t budget = std::min<uint64_t>(256ull << 20, room > requested_growth ? room - requested_growth : 0);
++        if (budget >= basalt::core::vmm::granularity()) {
++            if (!kv_drain(e)) return false;
++            std::string why;
++            const uint64_t moved = basalt::core::session_kv_promote(s, budget, why);
++            if (!why.empty()) { e = why; return false; }
++            if (moved > 0) {
++                std::printf("INFO kv_placement=gpu-first-host kv_gpu_mib=%llu kv_host_mib=%llu\n",
++                            (unsigned long long) (basalt::core::session_kv_mapped_bytes(s) >> 20),
++                            (unsigned long long) (basalt::core::session_kv_host_bytes(s) >> 20));
++                std::fflush(stdout);
++                basalt::log::info("basalt serve", "elastic KV: %llu MiB promoted from RAM into free GPU pages",
++                                  (unsigned long long) (moved >> 20));
++            }
++        }
++    }
+     if (basalt::core::session_kv_grow_bytes(s, cells) == 0) return true;
+     // `add` is the device memory a grow takes: with a KV floor held (--kv-pool full|N) its free pages back the cells
+     // first and need none, so a grow inside the floor fits whatever the card has free
+@@ -587,7 +705,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+     const uint64_t kv_before = basalt::core::session_kv_mapped_bytes(s);
+     // a pool of slots needs window graphs (up to a few row counts at once) beyond the reserve: a slot is admitted only with
+     // room left for them, so the requests past what memory admits wait instead of starving the windows
+-    const int64_t headroom = pool_headroom();
++    const int64_t headroom = pool_runtime_headroom();
+     int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
+     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
+     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
+@@ -640,14 +758,130 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+     const int64_t split_floor = sd.idx == 0 && o.batch > 1 ? split_floor_slots() : 0;
+     const int64_t read_new = (min_cells > 0 ? min_cells : cells) - had;
+     const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
++    const auto reclaim_ram = [&](uint64_t bytes, bool registration_only = false) {
++        uint64_t freed = 0;
++        if (srcp != &src) return freed;
++        const auto release = [&] {
++            freed = registration_only ? src.unpin_ram_tail(bytes) : src.release_ram_tail(bytes);
++        };
++        // Other cached slots do not own the shared expert copy. Open readers, not cached KV, gate its reclamation.
++        if (peers == 0) release();
++        else (void) reading_claims.reclaim_if_no_read(release);
++        return freed;
++    };
++    const auto try_host = [&] {
++        if (!shrink || !stages.empty() || o.reproducible || o.kv_resident != 0 || !host_kv_supported()) return false;
++        const int64_t target = min_cells > 0 ? std::min(cells, min_cells) : cells;
++        if (!kv_drain(e)) return false;
++        bool mapped = false;
++        bool driver_refused_tables = false;
++        for (int retry = 0; retry < 10; ++retry) {
++            const uint64_t floor_free = (uint64_t) std::max<int64_t>(0, pool_floor_free(sd.idx));
++            const uint64_t ordinary = (uint64_t) std::max<int64_t>(0, read_kv_vram_room(sd.idx, reserve_b)) + floor_free;
++            const uint64_t required = basalt::core::session_kv_device_growth(s, target);
++            const int64_t table_free = read_kv_vram_room(sd.idx, (int64_t) o.vram_reserve_mib << 20);
++            const uint64_t tables_room = (uint64_t) std::max<int64_t>(0, table_free) + floor_free;
++            if (required > tables_room || driver_refused_tables) {
++                // A driver refusal overrides stale telemetry. Recover the reserve deficit as well as the new rows.
++                const uint64_t lack = (driver_refused_tables ? required : required - tables_room)
++                                    + (uint64_t) std::max<int64_t>(0, -table_free) + (16ull << 20);
++                driver_refused_tables = false;
++                const int64_t gran = (int64_t) std::max<uint64_t>(1, basalt::core::vmm::granularity());
++                const int64_t before_cache = xc.mapped_bytes();
++                int64_t keep = std::max<int64_t>(0, (before_cache - (int64_t) lack) / gran * gran);
++                const int64_t boundary = xc.seg_start_below(before_cache);
++                if (boundary >= 0) keep = std::min(keep, boundary);
++                // Indexer rows cannot use RAM. Actually free device pages before retrying their allocation.
++                if (xc.segmented() && keep < before_cache && xc.slots_after_shrink(keep) >= cache_floor_slots_side(sd)) {
++                    if (!cache_shrink_side(sd, keep, e)) return false;
++                    continue;
++                }
++                const uint64_t available_host = (uint64_t) host_kv_room(o.ram_reserve_mib);
++                if (available_host < lack) (void) reclaim_ram(lack - available_host + (64ull << 20));
++                std::string why;
++                const uint64_t moved = lend_kv_pages(bslot_ss, ss, &s, lack, host_kv_reserve(o.ram_reserve_mib), why);
++                if (!why.empty()) { e = why; return false; }
++                if (moved > 0) continue;
++                // A full driver registration budget can block demotion even with physical RAM free.
++                if (reclaim_ram(lack + (64ull << 20), true) > 0) continue;
++                int64_t hard_floor = src.complement_ready() ? src.quota_floor_slots() : 0;
++                for (const PfPart& p : pf_parts) if (p.cache == &xc && p.first >= 0)
++                    hard_floor = std::max(hard_floor, lend_floor_slots(p, min_loan_chunk(), xc));
++                // The preferred prompt chunk is a speed target; it must not veto a small mandatory indexer grow.
++                if (xc.segmented() && keep < before_cache && xc.slots_after_shrink(keep) >= hard_floor) {
++                    if (!cache_shrink_side(sd, keep, e)) return false;
++                    continue;
++                }
++                e = "elastic KV: GPU indexer tables need " + std::to_string(required >> 20) +
++                    " MiB; no safe device pages could be reclaimed";
++                return false;
++            }
++            const uint64_t room_now = std::max(ordinary, std::min(required, tables_room));
++            const uint64_t grow = basalt::core::session_kv_grow_bytes(s, target);
++            const uint64_t host_need = grow > room_now ? grow - room_now : 0;
++            const uint64_t host_room = (uint64_t) host_kv_room(o.ram_reserve_mib);
++            // On continuation, amortize mapping over the existing growth window when its tables already fit.
++            // Never reclaim experts or reject the current request merely to preallocate optional pages.
++            if (target < cells && !retry && room_now >= basalt::core::session_kv_device_growth(s, cells)
++                && basalt::core::session_kv_grow_bytes(s, cells) <= room_now + host_room / 2) {
++                e.clear();
++                if (basalt::core::session_kv_map_tiered(s, cells, room_now, host_kv_reserve(o.ram_reserve_mib), e)) {
++                    mapped = true;
++                    break;
++                }
++                if (e.find("restoring the previous KV backing failed") != std::string::npos ||
++                    e.find("not enough") == std::string::npos) return false;
++                e.clear();
++                continue;
++            }
++            if (host_need > host_room) {
++                if (reclaim_ram(host_need - host_room + (64ull << 20)) > 0) relend();
++            }
++            e.clear();
++            if (basalt::core::session_kv_map_tiered(s, target, room_now, host_kv_reserve(o.ram_reserve_mib), e)) {
++                mapped = true; break;
++            }
++            basalt::log::warn("basalt serve", "elastic KV host backing refused: %s", e.c_str());
++            if (retry == 9 || e.find("restoring the previous KV backing failed") != std::string::npos) return false;
++            if (e.find("not enough host-mappable RAM") != std::string::npos) {
++                if (reclaim_ram(256ull << 20, true) == 0) return false;
++                relend();
++            } else if (e.find("not enough physical RAM") != std::string::npos) {
++                const uint64_t now = (uint64_t) host_kv_room(o.ram_reserve_mib);
++                if (reclaim_ram((host_need > now ? host_need - now : 0) + (64ull << 20)) == 0) return false;
++                relend();
++            } else if (e.find("not enough GPU backing for the KV indexer tables") != std::string::npos) {
++                // Re-enter the same reclamation path even when the expert cache is already at its floor.
++                driver_refused_tables = true;
++                continue;
++            } else return false;
++            // Driver accounting may settle after the host registrations or the refused grow's GPU pages are released.
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++        if (!mapped) return false;
++        kv_mapped_at = std::chrono::steady_clock::now();
++        kv_short = false;
++        ++kv_moves;
++        std::printf("INFO kv_placement=gpu-first-host kv_gpu_mib=%llu kv_host_mib=%llu\n",
++                    (unsigned long long) (basalt::core::session_kv_mapped_bytes(s) >> 20),
++                    (unsigned long long) (basalt::core::session_kv_host_bytes(s) >> 20));
++        std::fflush(stdout);
++        basalt::log::info("basalt serve", "elastic KV: %lld cells backed, %llu MiB GPU and %llu MiB RAM, expert cache %lld slots",
++                          (long long) basalt::core::session_kv_cells(s),
++                          (unsigned long long) (basalt::core::session_kv_mapped_bytes(s) >> 20),
++                          (unsigned long long) (basalt::core::session_kv_host_bytes(s) >> 20), (long long) xc.slots());
++        kv_ceiling_note();
++        return true;
++    };
+     for (int shrink_pass = 0;; ++shrink_pass) {
+         if (basalt::core::session_kv_grow_bytes(s, cells) == 0) break;
+         add = fresh(cells);
+         const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
+         auto fail_room = [&] {
++            if (try_host()) return true;
+             const int64_t left_now = std::max<int64_t>(0, room);
+             kv_short = true;
+-            e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use" + card + " (" +
++            if (e.empty()) e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use" + card + " (" +
+                 std::to_string(left_now >> 20) + " MiB left above the reserve and the window graphs' room)";
+             return false;
+         };
+@@ -679,11 +913,12 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+         auto keep_for = [&](int64_t a) {
+             return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
+         };
+-        const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
++        int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
+         auto leaves_floor = [&](int64_t c) {
+             const int64_t a = fresh(c);
+             return in_room(a) && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;
+         };
++        int64_t host_keep = -1;
+         if (!leaves_floor(cells)) {
+             // the most cells on the 256-cell grid that leave it, down to `min_cells`
+             int64_t best = -1;
+@@ -703,6 +938,40 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+                     room = read_kv_vram_room(sd.idx, reserve_b);
+                     continue;
+                 }
++                if (host_kv_supported() && stages.empty() && !o.reproducible && o.kv_resident == 0) {
++                    int64_t spare = gran * basalt::program::kv_cache_spare_granules(
++                        xc.mapped_bytes(), gran, std::min<int64_t>(floor, xc.full_slots()),
++                        [&](int64_t keep) { return xc.slots_after_shrink(keep); });
++                    const int64_t want = min_cells > 0 ? std::min(cells, min_cells) : cells;
++                    int64_t host_need = std::max<int64_t>(0, fresh(want) - std::max<int64_t>(0, room + spare));
++                    if (host_need > host_kv_room(o.ram_reserve_mib) && srcp == &src &&
++                        host_need - host_kv_room(o.ram_reserve_mib) < (int64_t) src.resident_bytes()) {
++                        const uint64_t need_ram = (uint64_t) (host_need - host_kv_room(o.ram_reserve_mib)) + (64ull << 20);
++                        if (reclaim_ram(need_ram) > 0) {
++                            relend();
++                            room = read_kv_vram_room(sd.idx, reserve_b);
++                            const int64_t now_floor = floor;
++                            spare = gran * basalt::program::kv_cache_spare_granules(
++                                xc.mapped_bytes(), gran, std::min<int64_t>(now_floor, xc.full_slots()),
++                                [&](int64_t keep) { return xc.slots_after_shrink(keep); });
++                            host_need = std::max<int64_t>(0, fresh(want) - std::max<int64_t>(0, room + spare));
++                        }
++                    }
++                    if (spare > 0 && host_need <= host_kv_room(o.ram_reserve_mib)) {
++                        // Reclaim the usable GPU tail before asking RAM to back the remainder.
++                        // A grow that cannot fit both tiers leaves the healthy expert cache intact.
++                        host_keep = xc.mapped_bytes() - spare;
++                        cells = want;
++                    } else {
++                        if (try_host()) return true;
++                        if (e.empty()) e = "elastic KV: new pages need " + std::to_string(host_need >> 20) +
++                            " MiB RAM after usable GPU cache is reclaimed; " + std::to_string(host_kv_room(o.ram_reserve_mib) >> 20) +
++                            " MiB RAM available above the configured reserve";
++                        kv_short = true;
++                        return false;
++                    }
++                }
++                if (host_keep < 0) {
+                 kv_short = true;
+                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
+                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
+@@ -712,12 +981,13 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+                                                         : " slots the next prompt chunk needs (") + std::to_string(xc.slots()) + " now, " +
+                     std::to_string(room >> 20) + " MiB free above the reserve)";
+                 return false;
++                }
+             }
+-            cells = best;
++            if (best >= 0) cells = best;
+             add = fresh(cells);
+         }
+         // whole tail segments: everything from the first one at or past `keep` goes
+-        int64_t keep = keep_for(add);
++        int64_t keep = host_keep >= 0 ? host_keep : keep_for(add);
+         // When mapping hit driver OOM despite telemetry, reclaim an extra slack if the floor allows it.
+         const int64_t slack = std::max<int64_t>(gran, 16LL << 20);
+         if (driver_oom && keep >= slack) {
+@@ -733,25 +1003,8 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
+         const int64_t cand = xc.seg_start_below(cache_before);
+         if (cand >= 0 && keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
+         if (keep >= cache_before) return fail_room();
+-        if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
+-        if (!xc.shrink(keep, e)) return false;
++        if (!cache_shrink_side(sd, keep, e)) return false;
+         if (xc.mapped_bytes() >= cache_before) return fail_room();
+-        const int64_t live = xc.slots();
+-        std::vector<int32_t> off;
+-        for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
+-            if (host_res[i] >= live) {
+-                sd.evicted->emplace_back((int32_t) i, host_res[i]);
+-                host_res[i] = basalt::core::kNotResident;
+-                off.push_back((int32_t) i);
+-            }
+-        {   // res_upload() and relend() work on CUDA0
+-            const basalt::core::OnDevice on0(home_dev());
+-            res_upload();
+-            relend();
+-        }
+-        // the experts the cells took from CUDA0's cache stay on the peer: the copies already there cost nothing, the rest
+-        // swap in for less-routed ones
+-        if (sd.idx == 0 && !peer_take(off, e)) return false;
+         driver_oom = false;
+         room = read_kv_vram_room(sd.idx, reserve_b);
+         // On paged drivers, allow a brief settle read if telemetry still appears short right after unmapping.
+@@ -838,12 +1091,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
+     if (add <= room || !xc.segmented()) return true;
+     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
+     const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
+-    if (const int others = self != nullptr ? resident_peers_side(sd, *self) : 0; others > 0) {
+-        kv_short = true;
+-        e = std::string(what) + ": +" + std::to_string(add >> 20) + " MiB would take experts out of VRAM" + card + " beside " +
+-            std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
+-        return false;
+-    }
++    const int others = self != nullptr ? resident_peers_side(sd, *self) : 0;
+     if (!kv_drain(e)) return false;
+     std::string ge;
+     if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
+@@ -857,10 +1105,58 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
+         room = planned ? budget_room : std::max<int64_t>(0, budget_room);
+         if (add <= room) return true;
+     }
++    const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
++    const auto cache_keep = [&] {
++        return cut >= 0 ? cut : std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
++    };
++    const bool cache_can_release = others == 0 && xc.slots_after_shrink(cache_keep()) >= cache_floor_slots_side(sd);
++    // Use the ordinary cache tail first. KV moves only when that cannot preserve the prompt workspace or peers.
++    if (!cache_can_release && cut < 0 && sd.idx == 0 && stages.empty() && !o.reproducible &&
++        o.kv_resident == 0 && host_kv_supported()) {
++        const auto release_experts = [&](uint64_t bytes, bool pins) {
++            uint64_t freed = 0;
++            if (srcp == &src) (void) reading_claims.reclaim_if_no_read([&] {
++                freed = pins ? src.unpin_ram_tail(bytes) : src.release_ram_tail(bytes);
++            });
++            return freed;
++        };
++        uint64_t moved = 0;
++        for (int attempt = 0; attempt < 3 && add > room; ++attempt) {
++            const uint64_t needed = (uint64_t) (add - budget_room) + (16ull << 20);
++            const uint64_t available = (uint64_t) host_kv_room(o.ram_reserve_mib);
++            if (available < needed && release_experts(needed - available + (64ull << 20), false) > 0) relend();
++            std::string why;
++            const uint64_t lent = lend_kv_pages(bslot_ss, ss, self, needed, host_kv_reserve(o.ram_reserve_mib), why);
++            moved += lent;
++            if (!why.empty()) { e = why; return false; }
++            if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
++                (void) cudaGetLastError();
++                e = std::string(what) + ": cannot recheck GPU memory after KV transfer";
++                return false;
++            }
++            budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
++            room = std::max<int64_t>(0, budget_room);
++            if (add <= room || attempt == 2 || (others == 0 && xc.slots_after_shrink(cache_keep()) >= cache_floor_slots_side(sd))) break;
++            if (lent >= needed) continue;
++            if (release_experts(needed - lent + (64ull << 20), true) == 0) break;
++            relend();
++        }
++        if (moved > 0) {
++            basalt::log::info("basalt serve", "%s: %llu MiB of KV transferred to RAM; conversation tokens retained",
++                              what, (unsigned long long) (moved >> 20));
++            kv_ceiling_note();
++        }
++        if (add <= room) return true;
++    }
++    if (others > 0) {
++        kv_short = true;
++        e = std::string(what) + ": +" + std::to_string(add >> 20) + " MiB would take experts out of VRAM" + card + " beside " +
++            std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
++        return false;
++    }
+     const auto t0 = Clock::now();
+     const int64_t before = xc.slots();
+-    const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+-    const int64_t keep = cut >= 0 ? cut : std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
++    const int64_t keep = cache_keep();
+     if (xc.slots_after_shrink(keep) < cache_floor_slots_side(sd)) {
+         e = std::string(what) + " would take the expert cache" + card + " below the slots the next prompt chunk needs";
+         kv_short = true;
+diff --git a/include/basalt/core/ram_load.hpp b/include/basalt/core/ram_load.hpp
+index 5d0a60f..9887753 100644
+--- a/include/basalt/core/ram_load.hpp
++++ b/include/basalt/core/ram_load.hpp
+@@ -54,6 +54,8 @@ public:
+     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
+     bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
+     void reset();
++    /// Shrinks allocation-backed host VMM in place at whole backing pieces; readers must already be stopped.
++    uint64_t trim(uint64_t keep);
+     uint8_t* data() const { return data_; }
+     uint64_t bytes() const { return bytes_; }
+     uint64_t capacity() const { return capacity_; }
+diff --git a/src/core/ram_load.cpp b/src/core/ram_load.cpp
+index 3381e0e..e92ad85 100644
+--- a/src/core/ram_load.cpp
++++ b/src/core/ram_load.cpp
+@@ -18,10 +18,18 @@
+ #include <mutex>
+ #include <thread>
+ #include <utility>
++#include <unordered_map>
+ 
+ namespace basalt::core {
+ 
+ namespace {
++std::mutex trimmed_host_mutex;
++std::unordered_map<const uint8_t*, uint64_t> trimmed_host_bytes;
++uint64_t mapped_host_bytes(const uint8_t* ptr, uint64_t capacity) {
++    const std::lock_guard<std::mutex> lock(trimmed_host_mutex);
++    const auto found = trimmed_host_bytes.find(ptr);
++    return found == trimmed_host_bytes.end() ? capacity : found->second;
++}
+ 
+ struct PrimaryCtxFns {
+     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
+@@ -607,16 +615,53 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
+     return true;
+ }
+ 
++uint64_t RamAllocation::trim(uint64_t keep) {
++    if (!data_) return 0;
++    if (!allocation_pinned_) {
++        if (keep >= bytes_) return 0;
++        const uint64_t page = basalt::platform::system_page_size();
++        if (!page) return 0;
++        const uint64_t to = bytes_ / page * page;
++        if (keep % page || to <= keep || !basalt::platform::discard_memory(data_ + keep, to - keep)) return 0;
++        const uint64_t gone = to - keep;
++        bytes_ = keep;
++        return gone;
++    }
++    const uint64_t before = mapped_host_bytes(data_, capacity_);
++    if (keep >= before) return 0;
++    const OnDevice on(vmm_device_);
++    if (cudaDeviceSynchronize() != cudaSuccess) return 0;
++    const uint64_t after = vmm::trim_host(data_, before, keep);
++    bytes_ = std::min(bytes_, after);
++    const uint64_t gone = before - after;
++    if (gone) {
++        {
++            const std::lock_guard<std::mutex> lock(trimmed_host_mutex);
++            trimmed_host_bytes[data_] = after;
++        }
++        std::lock_guard<std::mutex> lk(g_host_vmm_mu);
++        HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared :
++            (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices ? &g_host_vmm_dev[vmm_device_] : nullptr);
++        if (track) track->pinned = track->pinned > gone ? track->pinned - gone : 0;
++    }
++    return gone;
++}
++
+ void RamAllocation::reset() {
+     if (allocation_pinned_) {
+-        vmm::free_host(data_, capacity_);
++        const uint64_t mapped = mapped_host_bytes(data_, capacity_);
++        vmm::free_host(data_, mapped, capacity_);
++        {
++            const std::lock_guard<std::mutex> lock(trimmed_host_mutex);
++            trimmed_host_bytes.erase(data_);
++        }
+         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+         HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared
+                                           : (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices
+                                                  ? &g_host_vmm_dev[vmm_device_]
+                                                  : nullptr);
+         if (track != nullptr) {
+-            track->pinned = track->pinned > capacity_ ? track->pinned - capacity_ : 0;
++            track->pinned = track->pinned > mapped ? track->pinned - mapped : 0;
+             if (track->pinned == 0) {
+                 track->budget_known = false;
+                 track->initial_budget = 0;
+diff --git a/include/basalt/core/expert_source.hpp b/include/basalt/core/expert_source.hpp
+index e06152e..39ec9d2 100644
+--- a/include/basalt/core/expert_source.hpp
++++ b/include/basalt/core/expert_source.hpp
+@@ -318,6 +318,12 @@ public:
+     int64_t blobs() const { return blobs_; }
+     uint64_t pinned_bytes() const { return complement_pinned_ && !unpinned_ ? complement_pin_limit_ : 0; }
+     uint64_t resident_bytes() const { return complement_bytes_; }
++    /// At a quiescent boundary, release the private host-VMM tail for active KV; kept offsets never move.
++    uint64_t release_ram_tail(uint64_t wanted);
++    uint64_t reclaimable_ram_bytes() const;
++    /// Releases GPU registration of expert RAM while retaining its bytes for CPU reads and staged copies.
++    uint64_t unpin_ram_tail(uint64_t wanted);
++    uint64_t active_resident_bytes() const;
+     bool complement_pinned() const { return complement_pinned_; }
+     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
+     bool complement_ready() const { return complement_ready_; }
+diff --git a/src/core/expert_source_complement.cpp b/src/core/expert_source_complement.cpp
+index acc0f1f..deeb536 100644
+--- a/src/core/expert_source_complement.cpp
++++ b/src/core/expert_source_complement.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/core/pinned.hpp"
+ #include "basalt/core/loader.hpp"
+ #include "basalt/core/ram_load.hpp"
++#include "basalt/core/vmm.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "basalt/platform/direct_file.hpp"
+ #include "basalt/platform/memory.hpp"
+@@ -566,6 +567,101 @@ bool FileExpertSource::plan_cache_complement(
+     return true;
+ }
+ 
++uint64_t FileExpertSource::active_resident_bytes() const {
++    return complement_allocation_.data() ? complement_allocation_.bytes() : complement_bytes_;
++}
++
++uint64_t FileExpertSource::unpin_ram_tail(uint64_t wanted) {
++    if (!wanted || !complement_ready_ || complement_allocation_.allocation_pinned() || complement_shared_.valid() ||
++        !staged_.empty() || exchange_live() || unpinned_ || !complement_pin_limit_) return 0;
++    const uint64_t before = complement_pin_limit_;
++    while (before - complement_pin_limit_ < wanted) {
++        if (complement_slice_at_.empty()) {
++            if (cudaHostUnregister(complement_arena_) != cudaSuccess) { (void) cudaGetLastError(); break; }
++            complement_pin_limit_ = 0;
++            break;
++        }
++        const uint64_t at = complement_slice_at_.back();
++        if (cudaHostUnregister((uint8_t*) complement_arena_ + at) != cudaSuccess) { (void) cudaGetLastError(); break; }
++        complement_pin_limit_ = at;
++        complement_slice_at_.pop_back();
++        complement_slice_dev_.pop_back();
++        if (complement_pin_limit_ == 0) break;
++    }
++    complement_partial_ = true;
++    if (!complement_pin_limit_) { complement_pinned_ = false; complement_device_ = nullptr; }
++    const uint64_t freed = before - complement_pin_limit_;
++    if (freed) basalt::log::info("basalt memory", "expert RAM GPU registration released %llu MiB; all expert bytes retained in RAM",
++                                (unsigned long long) (freed >> 20));
++    return freed;
++}
++
++uint64_t FileExpertSource::reclaimable_ram_bytes() const {
++    if (!complement_ready_ || !complement_allocation_.data() || complement_shared_.valid() ||
++        !homes_pending_.empty() || !staged_.empty() || exchange_live() ||
++        unpinned_) return 0;
++    return complement_allocation_.bytes();
++}
++
++uint64_t FileExpertSource::release_ram_tail(uint64_t wanted) {
++    if (!wanted || !reclaimable_ram_bytes()) return 0;
++    const uint64_t before = complement_allocation_.bytes();
++    if (before == 0) return 0;
++    uint64_t keep = wanted >= before ? 0 : (before - wanted) / vmm::host_piece_bytes * vmm::host_piece_bytes;
++    if (!complement_allocation_.allocation_pinned()) {
++        // Registered slices may cross the requested cut. Drop whole registrations before discarding their RAM.
++        while (!complement_slice_at_.empty()) {
++            const size_t last = complement_slice_at_.size() - 1;
++            const uint64_t at = complement_slice_at_[last];
++            const uint64_t end = complement_pin_limit_;
++            if (end <= keep) break;
++            if (cudaHostUnregister((uint8_t*) complement_arena_ + at) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
++            // The kept prefix of this registration remains valid CPU memory after unregistering the whole slice.
++            complement_pin_limit_ = at;
++            complement_slice_at_.pop_back();
++            complement_slice_dev_.pop_back();
++        }
++        if (complement_slice_at_.empty() && complement_pin_limit_ > keep) {
++            if (cudaHostUnregister(complement_arena_) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
++            complement_pin_limit_ = 0;
++        }
++        if (complement_pin_limit_ == 0) { complement_pinned_ = false; complement_device_ = nullptr; }
++        if (complement_locked_ > 0 && complement_lock_off_ + complement_locked_ > keep) {
++            const uint64_t from = std::max(keep, complement_lock_off_);
++            basalt::platform::unlock_resident((uint8_t*) complement_arena_ + from,
++                                              complement_lock_off_ + complement_locked_ - from);
++            complement_locked_ = from - complement_lock_off_;
++        }
++    }
++    // No live offset may straddle the first released piece. Dropped experts still have their immutable file copy.
++    auto next = complement_offsets_;
++    for (int64_t layer = 0; layer < n_layers_; ++layer)
++        for (int64_t expert = 0; expert < n_expert_; ++expert) {
++            const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
++            const uint64_t off = next[i];
++            if (off == kNoComplement || off >= complement_bytes_) continue;
++            if (off >= keep || blob_bytes_at(layer, expert) > keep - off) next[i] = kNoComplement;
++        }
++    const uint64_t gone = complement_allocation_.trim(keep);
++    if (!gone) return 0;
++    const uint64_t actual = complement_allocation_.bytes();
++    // A driver may refuse a later unmap. Keep the conservative dropped set; all retained expert bytes remain mapped.
++    complement_offsets_ = std::move(next);
++    spare_free_.erase(std::remove_if(spare_free_.begin(), spare_free_.end(), [actual, this](const auto& place) {
++        return place.first < complement_bytes_ && (place.first >= actual || place.second > actual - place.first);
++    }), spare_free_.end());
++    for (auto it = spare_cap_.begin(); it != spare_cap_.end();) {
++        if (it->first < complement_bytes_ && (it->first >= actual || it->second > actual - it->first)) it = spare_cap_.erase(it);
++        else ++it;
++    }
++    complement_pin_limit_ = std::min(complement_pin_limit_, actual);
++    complement_partial_ = true;
++    complement_lent_slots_ = complement_backed_top_ = 0;
++    basalt::log::info("basalt memory", "RAM expert cache released %llu MiB for active KV; %llu MiB kept, missing experts use the model file",
++                      (unsigned long long) (gone >> 20), (unsigned long long) (actual >> 20));
++    return gone;
++}
++
+ void FileExpertSource::pin_landed_complement() {
+     PendingComplement& pc = pending_complement_;
+     if (!pc.pin_after_reads) return;
+diff --git a/include/basalt/platform/memory.hpp b/include/basalt/platform/memory.hpp
+index a8d861c..854421f 100644
+--- a/include/basalt/platform/memory.hpp
++++ b/include/basalt/platform/memory.hpp
+@@ -266,6 +266,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
+ /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
+ /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
+ uint64_t available_memory();
++/// Discards page-aligned private committed memory whose contents are no longer used; keeps its address reserved.
++bool discard_memory(void* address, uint64_t bytes);
+ /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
+ /// fails.
+ uint64_t pinnable_memory();
+diff --git a/src/platform/memory_advise.cpp b/src/platform/memory_advise.cpp
+index 1ea9d63..b7e6b7d 100644
+--- a/src/platform/memory_advise.cpp
++++ b/src/platform/memory_advise.cpp
+@@ -5,6 +5,17 @@
+ 
+ namespace basalt::platform {
+ 
++bool discard_memory(void* address, uint64_t bytes) {
++    if (!bytes) return true;
++    const uint64_t page = system_page_size();
++    if (!address || !page || (uintptr_t) address % page || bytes % page) return false;
++#if defined(_WIN32)
++    return DiscardVirtualMemory(address, (SIZE_T) bytes) == ERROR_SUCCESS;
++#else
++    return madvise(address, (size_t) bytes, MADV_DONTNEED) == 0;
++#endif
++}
++
+ #if defined(_WIN32)
+ namespace {
+ constexpr uint64_t kPrefetchStep = 128ull << 10;
+diff --git a/tests/core/elastic_array_test.cpp b/tests/core/elastic_array_test.cpp
+index ed9c975..c912141 100644
+--- a/tests/core/elastic_array_test.cpp
++++ b/tests/core/elastic_array_test.cpp
+@@ -3,6 +3,7 @@
+ // gives back what it mapped. Needs a CUDA device; skips (77) without one.
+ #include "basalt/core/elastic_array.hpp"
+ #include "basalt/core/kv_reservoir.hpp"
++#include "basalt/core/kv_placement.hpp"
+ #include "basalt/core/pooled_kv.hpp"
+ #include "basalt/core/vmm.hpp"
+ #include "basalt/platform/system.hpp"
+@@ -35,6 +36,13 @@ uint8_t pattern(uint64_t i) { return (uint8_t) (i * 131u + 7u); }
+ }  // namespace
+ 
+ int main() {
++    using basalt::core::kv_device_share;
++    check(kv_device_share(24, 8, 4, 32, 64, 2) == 12, "KV gets its fair device share after all tables are reserved");
++    check(kv_device_share(8, 8, 4, 32, 64, 2) == 4, "no optional KV consumes another layer's table reservation");
++    check(kv_device_share(7, 8, 4, 32, 64, 2) == 0, "an insufficient table budget is rejected");
++    check(kv_device_share(14, 4, 4, 64, 64, 4) == 12, "the last layer takes remaining whole GPU granules");
++    check(kv_device_share(UINT64_MAX, 0, 0, UINT64_MAX / 4, UINT64_MAX, 4096) <= UINT64_MAX / 4,
++          "large KV shares do not overflow integer multiplication");
+     int n = 0;
+     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || !basalt::core::vmm::supported()) {
+         cudaGetLastError();
+@@ -104,6 +112,12 @@ int main() {
+     // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
+     // reuse, and a trim gives them back to the floor first
+     {
++        ElasticArray coarse;
++        check(coarse.open(gran * 4, err, 1) && coarse.ensure(gran * 3, 0, err), "open indivisible GPU extent");
++        check(cudaMemset(coarse.data(), 0x6b, gran * 3) == cudaSuccess, "write indivisible GPU extent");
++        check(coarse.demote(gran, 1ull << 30, err) == gran * 3 && coarse.host_bytes() == gran * 3,
++              "a workspace target smaller than one allocation still releases its indivisible GPU extent");
++        check(read(coarse, 0, gran * 3) == std::vector<uint8_t>(gran * 3, 0x6b), "coarse demotion preserves every byte");
+         using basalt::core::KvReservoir;
+         const auto free_mib = [] { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (int64_t) (f >> 20); };
+         uint64_t created = 0, released = 0;
+@@ -222,6 +236,69 @@ int main() {
+         e.trim(0);
+         check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
+     }
++    if (const uint64_t hg = basalt::core::vmm::host_granularity(); hg && gran % hg == 0) {
++        ElasticArray mixed;
++        check(mixed.open(gran * 8, err, 1), "open mixed backing range");
++        check(mixed.ensure(gran, 0, err), "GPU first extent");
++        std::vector<uint8_t> prefix(gran, 0x5a);
++        check(cudaMemcpy(mixed.data(), prefix.data(), gran, cudaMemcpyHostToDevice) == cudaSuccess, "write GPU prefix");
++        uint8_t* const addr = mixed.data();
++        check(mixed.ensure_host(gran * 3, 1ull << 30, err), "extend only new pages into RAM");
++        check(mixed.data() == addr && mixed.backed() == gran * 3 && mixed.host_bytes() == gran * 2,
++              "mixed backing retains addresses and counts RAM separately");
++        check(read(mixed, 0, gran) == prefix, "host growth preserves GPU prefix");
++        check(read(mixed, gran, gran * 3) == std::vector<uint8_t>(gran * 2, 0), "new host pages are zero");
++        check(!mixed.ensure_host(gran * 4, UINT64_MAX, err) && mixed.host_bytes() == gran * 2,
++              "RAM reserve refuses growth without changing existing backing");
++        check(cudaMemset(mixed.data() + gran, 0x33, gran * 2) == cudaSuccess, "write host KV contents before promotion");
++        err.clear();
++        check(mixed.promote(0, err) == 0 && mixed.host_bytes() == gran * 2, "promotion needs actual GPU budget");
++        check(mixed.promote(gran * 2, err) == gran * 2 && mixed.host_bytes() == 0 && mixed.data() == addr,
++              "free GPU memory takes RAM pages back at the same addresses");
++        check(read(mixed, gran, gran * 3) == std::vector<uint8_t>(gran * 2, 0x33), "promotion preserves every host byte");
++        check(mixed.ensure(gran * 4, 0, err), "available GPU backs subsequent growth");
++        check(mixed.device_reclaimable() == gran * 4, "promoted GPU pages count as reclaimable VRAM");
++        check(mixed.demote(gran * 2, UINT64_MAX, err) == 0 && mixed.host_bytes() == 0,
++              "a RAM reserve prevents demotion without touching GPU pages");
++        err.clear();
++        const auto before_demote = read(mixed, 0, gran * 4);
++        const uint64_t demoted = mixed.demote(gran * 2, 1ull << 30, err);
++        check(demoted >= gran * 2 && err.empty() && mixed.host_bytes() == demoted,
++              "live GPU extents move to RAM toward the byte target");
++        check(mixed.data() == addr && mixed.backed() == gran * 4 && read(mixed, 0, gran * 4) == before_demote,
++              "demotion preserves addresses, capacity and every live byte");
++        check(mixed.promote(demoted, err) == demoted && read(mixed, 0, gran * 4) == before_demote,
++              "demoted pages promote again without corrupting their contents");
++        ElasticArray batch_promote;
++        check(batch_promote.open(gran * 16, err, 1) && batch_promote.ensure_host(gran * 12, 1ull << 30, err),
++              "open several host extents for a batched promotion");
++        check(cudaMemset(batch_promote.data(), 0x4c, gran * 12) == cudaSuccess, "write host extents before batched promotion");
++        const auto batch_addr = batch_promote.data();
++        check(batch_promote.promote(gran * 8, err) == gran * 8 && batch_promote.host_bytes() == gran * 4 &&
++              batch_promote.data() == batch_addr && read(batch_promote, 0, gran * 12) == std::vector<uint8_t>(gran * 12, 0x4c),
++              "batched copies preserve all extents and obey the GPU byte budget");
++        check(batch_promote.promote(gran * 4, err) == gran * 4 && batch_promote.host_bytes() == 0 &&
++              read(batch_promote, 0, gran * 12) == std::vector<uint8_t>(gran * 12, 0x4c),
++              "the remaining host extents promote without changing earlier copies");
++        mixed.trim(gran);
++        check(mixed.host_bytes() == 0 && mixed.backed() == gran && read(mixed, 0, gran) == prefix,
++              "trim releases host tail and preserves GPU prefix");
++        using basalt::core::KvReservoir;
++        KvReservoir res;
++        const basalt::core::PageSource pages{
++            [](uint64_t bytes, bool* oom) { return basalt::core::vmm::create(bytes, oom); },
++            [](unsigned long long h) { basalt::core::vmm::release(h); }};
++        ElasticArray pooled;
++        check(res.hold(gran * 2, gran, pages, err) && pooled.open(gran * 4, err, 1), "open mixed reservoir range");
++        check(pooled.ensure(gran, 0, err, nullptr, &res) && pooled.ensure_host(gran * 3, 1ull << 30, err),
++              "reservoir GPU pages can precede RAM pages");
++        err.clear();
++        check(pooled.promote(gran, err) == gran && pooled.host_bytes() == gran && res.free_pages() == 0,
++              "promotion reuses free GPU floor pages without mixing host handles into the reservoir");
++        pooled.trim(0, &res);
++        check(res.free_pages() == 2 && pooled.host_bytes() == 0 && pooled.backed() == 0,
++              "host handles never enter GPU reservoir on trim");
++    }
+     check(cudaGetLastError() == cudaSuccess, "no sticky error");
+     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
+     return fails == 0 ? 0 : 1;
+diff --git a/tests/core/kv_arena_test.cpp b/tests/core/kv_arena_test.cpp
+index 9ad32cc..92bc5df 100644
+--- a/tests/core/kv_arena_test.cpp
++++ b/tests/core/kv_arena_test.cpp
+@@ -301,6 +301,45 @@ int main() {
+         if (!r.map(4 * kGrid, err) || created != floor + add || released != add || !all(r.array(0), 4 * b1, 0) ||
+             (check_free_vram && !near(free_beside(), held))) return fail("a page taken again is zero", err);
+     }
++    if (const auto hg = basalt::core::vmm::host_granularity(); hg && basalt::core::vmm::granularity() % hg == 0) {
++        basalt::core::KvArena tiered;
++        const uint64_t gran = basalt::core::vmm::granularity();
++        if (!tiered.open({gran}, 16, 256, err)) return fail("open tiered arena", err);
++        tiered.set_extent_cells(256);
++        if (!tiered.map(256, err) || cudaMemset(tiered.array(0), 0x5a, gran) != cudaSuccess)
++            return fail("write tiered GPU prefix", err);
++        uint64_t gpu_budget = gran;
++        if (!tiered.map_tiered(1024, err, gpu_budget, 1ull << 30) || tiered.host_bytes() != 2 * gran || gpu_budget != 0)
++            return fail("GPU budget then host pages", err);
++        if (!all(tiered.array(0), gran, 0x5a) || !all(tiered.array(0) + gran, 3 * gran, 0))
++            return fail("tiered contents", err);
++        if (tiered.unmap_bytes(512) != 0) return fail("host tail is not reclaimable VRAM");
++        if (!tiered.unmap(256, err) || tiered.host_bytes() != 0 || tiered.mapped_bytes() != gran)
++            return fail("tiered unmap", err);
++        basalt::core::KvArena indexed;
++        if (!indexed.open({gran, gran}, 8, 256, err)) return fail("open indexed tiered arena", err);
++        indexed.set_device_only(1);
++        uint64_t index_budget = gran * 2;
++        if (indexed.device_growth(512) != gran * 2 || !indexed.map_tiered(512, err, index_budget, 1ull << 30) ||
++            indexed.host_bytes() != gran * 2 || index_budget != 0)
++            return fail("indexer gets GPU budget before larger KV arrays", err);
++        if (!all(indexed.array(0), gran * 2, 0) || !all(indexed.array(1), gran * 2, 0))
++            return fail("indexer and host KV contents", err);
++    }
++    if (const auto hg = basalt::core::vmm::host_granularity(); hg && basalt::core::vmm::granularity() % hg == 0) {
++        basalt::core::KvArena movable;
++        const uint64_t gran = basalt::core::vmm::granularity();
++        if (!movable.open({gran, gran}, 4, 256, err)) return fail("open movable arena", err);
++        movable.set_device_only(1);
++        if (!movable.map(512, err) || cudaMemset(movable.array(0), 0x45, gran * 2) != cudaSuccess ||
++            cudaMemset(movable.array(1), 0x67, gran * 2) != cudaSuccess) return fail("write movable arena", err);
++        uint8_t* const address = movable.array(0);
++        if (movable.demote(gran * 4, 1ull << 30, err) != gran * 2 || movable.host_bytes() != gran * 2 ||
++            movable.device_growth(512) != 0 || movable.array(0) != address ||
++            !all(movable.array(0), gran * 2, 0x45) || !all(movable.array(1), gran * 2, 0x67))
++            return fail("only live KV moves; the indexer table stays on GPU", err);
++        if (!movable.unmap(0, err) || movable.host_bytes() != 0) return fail("unmap demoted arena", err);
++    }
+     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
+               "on a grid, segments of a borrowed range, a floor's pages kept");
+     return 0;
+diff --git a/src/models/qwen4exp/serve/vision.cpp b/src/models/qwen4exp/serve/vision.cpp
+index 2d81932..d02bca8 100644
+--- a/src/models/qwen4exp/serve/vision.cpp
++++ b/src/models/qwen4exp/serve/vision.cpp
+@@ -388,6 +388,62 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
+         if (given > 0)
+             basalt::log::info("basalt serve", "image encoder: %lld spare KV cells given back for the encode", (long long) given);
+     }
++    if (k > p.cache->slots() && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
++        // The encoder borrows this workspace only until images_done; decode graph headroom need not stay unused.
++        const uint64_t gran = std::max<uint64_t>(1, basalt::core::vmm::granularity());
++        const uint64_t want = (uint64_t) p.cache->grow_boundary((int64_t) need);
++        const auto grow = [&] {
++            const int64_t room_now = std::max<int64_t>(0,
++                read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20));
++            const int64_t limit = std::min<int64_t>((int64_t) want, p.cache->mapped_bytes() + room_now);
++            std::string why;
++            if (!p.cache->grow(limit, why) && !why.empty())
++                basalt::log::warn("basalt serve", "image encoder cache growth: %s", why.c_str());
++        };
++        grow();
++        if ((uint64_t) p.cache->mapped_bytes() < want && stages.empty() && !o.reproducible && o.kv_resident == 0 &&
++            basalt::core::vmm::host_granularity() > 0) {
++            // Move live K/V only at this drained boundary. Indexer tables and the conversation stay intact.
++            uint64_t moved = 0;
++            const int64_t free = read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20);
++            const uint64_t reserve_shortfall = (uint64_t) std::max<int64_t>(0, -free);
++            const uint64_t budget = want - p.cache->mapped_bytes() + reserve_shortfall + gran;
++            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, o.ram_reserve_mib) << 20;
++            std::vector<basalt::core::SessionState*> sessions = {&ss};
++            if (!bslot_ss.empty()) for (const auto& slot : bslot_ss[0])
++                if (slot.get() != &ss) sessions.push_back(slot.get());
++            for (int attempt = 0; attempt < 3 && moved < budget; ++attempt) {
++                for (auto* state : sessions) {
++                    std::string why;
++                    moved += basalt::core::session_kv_demote(*state, budget - moved, reserve, why);
++                    if (!why.empty()) { e = why; return false; }
++                    if (moved >= budget) break;
++                }
++                if (moved >= budget || attempt == 2 || srcp != &src) break;
++                // Host KV and registered expert RAM share the driver's mapping allowance.
++                const uint64_t shortage = budget - moved + (64ull << 20);
++                if (!src.unpin_ram_tail(shortage) && !src.release_ram_tail(shortage)) break;
++                relend();
++            }
++            if (moved > 0) {
++                basalt::log::info("basalt serve", "image encoder: %llu MiB of live KV moved to RAM without discarding tokens",
++                                  (unsigned long long) (moved >> 20));
++                grow();
++                kv_ceiling_note();
++            }
++        }
++        if ((uint64_t) p.cache->mapped_bytes() < want) {
++            // The reserve also pays for transient workspaces. The encoder returns this growth before prompt/decode resumes.
++            const int64_t transient_reserve = (int64_t) std::min(o.vram_reserve_mib, 64) << 20;
++            const int64_t transient_room = std::max<int64_t>(0, read_kv_vram_room(0, transient_reserve));
++            const int64_t limit = std::min<int64_t>((int64_t) want, p.cache->mapped_bytes() + transient_room);
++            std::string why;
++            if (!p.cache->grow(limit, why) && !why.empty())
++                basalt::log::warn("basalt serve", "image encoder transient workspace: %s", why.c_str());
++        }
++        k = serve_loans::cache_slots_for(*p.cache, need);
++        room = lendable(false);
++    }
+     const int64_t usable = file_refill ? lendable(true) : room;
+     if (k <= 0 || k > usable) {
+         e = image_lend_refusal(k, usable, need, p.cache->slots(), p.cache->bytes());
+@@ -452,13 +508,35 @@ void Engine::vis_detach() {
+ }
+ 
+ bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
+-    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
++    const int64_t cache_before = !tp.active && !pf_parts.empty() ? pf_parts[0].cache->mapped_bytes() : 0;
++    const auto return_workspace = [&] {
++        if (cache_before <= 0 || pf_parts[0].cache->mapped_bytes() <= cache_before) return true;
++        vis_detach();
++        auto& cache = *pf_parts[0].cache;
++        std::string why;
++        if (!cache.shrink(cache_before, why)) {
++            e = "image encoder workspace return: " + why;
++            return false;
++        }
++        const auto& part = pf_parts[0];
++        for (size_t i = (size_t) (part.lb * g.n_expert), end = std::min(host_res.size(), (size_t) (part.le * g.n_expert));
++             i < end; ++i)
++            if (host_res[i] >= cache.slots()) host_res[i] = basalt::core::kNotResident;
++        relend();
++        res_upload();
++        return true;
++    };
++    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) {
++        (void) return_workspace();
++        return false;
++    }
+     const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
+     if (!vis_enc.encode(patches, sz, rows)) {
+         e = "the vision encoder failed: " + vis_enc.last_error();
++        (void) return_workspace();
+         return false;
+     }
+-    return true;
++    return return_workspace();
+ }
+ 
+ // ---- the session's side
+diff --git a/tests/core/file_expert_homes_test.cpp b/tests/core/file_expert_homes_test.cpp
+index b406931..3dd4b2b 100644
+--- a/tests/core/file_expert_homes_test.cpp
++++ b/tests/core/file_expert_homes_test.cpp
+@@ -73,7 +73,7 @@ int run() {
+             const int32_t slot = cache.admit(l, e);
+             require(slot >= 0 && cache.fill_slot_blocking(slot, src.blob(l, e), err, (int64_t) blob), "cache fill " + err);
+         }
+-    require(src.pin_cache_complement(cache, err, false, {}, -1, 0), err);
++    require(src.pin_cache_complement(cache, err, true, {}, -1, 0), err);
+     require(src.reserve_exchanges(4, err), err);
+ 
+     // an adaptive swap lands: from here the exchange table stays allocated (the case a plain emptiness guard misses)
+@@ -139,6 +139,14 @@ int run() {
+     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
+     src.homes_abort();
+     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
++    // Homes use separate allocations and an unchanged offset space; they do not pin the compact copy's unused tail.
++    require(src.reclaimable_ram_bytes() > 0, "live homes incorrectly blocked all compact expert RAM reclaim");
++    const uint64_t homes_kept = src.homes_bytes();
++    require(src.release_ram_tail(src.reclaimable_ram_bytes()) > 0, "compact expert RAM was not returned for KV");
++    require(src.homes_bytes() == homes_kept && src.active_resident_bytes() == 0, "reclaim touched independent homes");
++    for (const auto& [l, e] : keep)
++        require(src.has_resident(l, e) && src.equals_file(l, e, src.blob(l, e)), "a homed expert was corrupted by compact RAM reclaim");
++    require(src.equals_file(1, 127, src.blob(1, 127)), "a reclaimed compact expert did not fall back to its model file");
+     return 0;
+ }
+ 
+diff --git a/include/basalt/core/expert_cache.hpp b/include/basalt/core/expert_cache.hpp
+index 976b850..508196d 100644
+--- a/include/basalt/core/expert_cache.hpp
++++ b/include/basalt/core/expert_cache.hpp
+@@ -172,6 +172,8 @@ public:
+     int64_t segment_bytes() const { return seg_; }
+     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
+     int64_t mapped_bytes() const;
++    /// The smallest physical segment end covering `bytes`, capped at the whole arena.
++    int64_t grow_boundary(int64_t bytes) const;
+     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
+     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
+     /// call failed.
+diff --git a/src/core/expert_cache.cpp b/src/core/expert_cache.cpp
+index 4e87430..0eaf7f0 100644
+--- a/src/core/expert_cache.cpp
++++ b/src/core/expert_cache.cpp
+@@ -245,6 +245,16 @@ int64_t ExpertCache::mapped_bytes() const {
+     return mapped_segs_ > 0 ? layout_.off[(size_t) mapped_segs_ - 1] + layout_.size[(size_t) mapped_segs_ - 1] : 0;
+ }
+ 
++int64_t ExpertCache::grow_boundary(int64_t bytes) const {
++    if (bytes <= 0) return 0;
++    if (segs_.empty()) return full_bytes();
++    for (size_t i = 0; i < layout_.off.size(); ++i) {
++        const int64_t end = layout_.off[i] + layout_.size[i];
++        if (end >= bytes) return end;
++    }
++    return full_bytes();
++}
++
+ int64_t ExpertCache::slots_within(int64_t bytes) const {
+     if (bytes >= full_bytes()) return slots_;
+     if (bytes <= 0) return 0;
+diff --git a/tests/core/expert_cache_segmented_test.cpp b/tests/core/expert_cache_segmented_test.cpp
+index b42180e..bf206af 100644
+--- a/tests/core/expert_cache_segmented_test.cpp
++++ b/tests/core/expert_cache_segmented_test.cpp
+@@ -108,6 +108,9 @@ int main() {
+             c.slot_of(0, 39) != basalt::core::kNotResident)
+             return fail("residency after the shrink");
+         if (c.admit(0, 40) != basalt::core::kNotResident) return fail("admission into the shrunk tail");
++        if (c.grow_boundary(0) != 0 || c.grow_boundary(33ll << 20) != (40ll << 20) ||
++            c.grow_boundary(40ll << 20) != (40ll << 20) || c.grow_boundary(1ll << 40) != c.full_bytes())
++            return fail("workspace segment boundary");
+         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
+         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
+         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
+diff --git a/src/models/qwen4exp/serve/engine.hpp b/src/models/qwen4exp/serve/engine.hpp
+index 2af48e7..6098c41 100644
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -650,6 +650,7 @@ private:
+     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
+     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
+     bool cache_regrow_side(const KvSide& sd, std::string& e);
++    bool cache_shrink_side(const KvSide& sd, int64_t keep, std::string& e);
+     /// `keep_free`: device bytes that stay free beside `bytes` above the reserve (a KV grow's headroom for window graphs).
+     /// `cut`: where the cache is cut when this reading of the free memory lacks `bytes`, as the caller planned it from its
+     /// own reading (the KV floor's cut, pool_floor_cut); -1: at the bytes this reading lacks.
+@@ -678,6 +679,7 @@ private:
+     void enc_command(const std::string& cmd);
+     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
+     int64_t pool_headroom() const { return (int64_t) pool_graph_headroom(!bslot_ss.empty(), !turns); }   ///< device memory a pool keeps free for window graphs
++    int64_t pool_runtime_headroom() const;
+     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
+     bool solo() const { return bslot_ss.empty(); }
+     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+diff --git a/src/program/serve/commands.cpp b/src/program/serve/commands.cpp
+index 194a418..6427090 100644
+--- a/src/program/serve/commands.cpp
++++ b/src/program/serve/commands.cpp
+@@ -210,7 +210,7 @@ Flow Runtime::dispatch() {
+         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
+         // waits for the WAKE
+         if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+-        // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
++        // idle: once no line has come for thirty seconds, what a crash would
+         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
+         // waits
+         bool got = try_next_line(line), parking = true;
+@@ -219,7 +219,7 @@ Flow Runtime::dispatch() {
+         if (!got && !asleep) prefault_during_idle();
+         std::string pe;
+         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
+-            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
++            const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 30000);
+             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+             got = r == 1;
+             while (!got && !(got = try_next_line(line)) && disk.enabled()) {

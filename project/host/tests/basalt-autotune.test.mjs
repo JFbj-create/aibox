@@ -14,6 +14,16 @@ function candidates(engine, modelPatch = {}) {
   return tuningCandidates({ id: 'm', format: 'gguf', max_context: 32768, engine, ...modelPatch }, {}, manager, () => engine, value => value);
 }
 
+test('architecture-aware tuning tests only supported KV formats and omits irrelevant parameter axes', () => {
+  const rows = candidates('basalt', { format: 'basalt', architecture: 'mistral5', kv: 'fp8',
+    kvFormats: ['fp8', 'int8'], unsupportedTuningFields: ['prefill', 'prefill_cpu_share', 'pool_workers', 'pool_affinity', 'mtp_window', 'ple_inflight', 'ple_row_cache', 'adapt_swaps', 'kv_resident'] });
+  assert.equal(rows[0].values.kv, 'fp8');
+  assert.ok(rows.every(row => ['fp8', 'int8'].includes(row.values.kv)));
+  assert.ok(rows.every(row => row.values.prefill === undefined && row.values.kv_resident === undefined));
+  assert.ok(rows.some(row => row.values.kv === 'int8'));
+  assert.equal(candidates('basalt', { format: 'basalt', kv: 'fp8' })[0].values.kv, 'fp8');
+});
+
 test('Qwen streaming trials use valid resident floors and test CPU/GPU prefill division within the existing budget',()=>{
  const model={id:'m',format:'basalt',architecture:'qwen4exp',max_context:262144,engine:'basalt',kv:'int8'};
  const manager={state:()=>({defaultEngine:'basalt'}),config:()=>({})};

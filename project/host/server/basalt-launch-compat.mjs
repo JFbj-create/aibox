@@ -1,6 +1,7 @@
 /** Validate generated launch options against the selected binary AND model, without loading weights. */
 import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createBasaltModelCapabilities, compatibleBasaltKv, parseBasaltKvFormats } from './basalt-model-capabilities.mjs';
 
 // These are performance defaults shared by the client, not requirements of every
 // architecture. Never silently drop context, KV precision, GPU or concurrency.
@@ -10,6 +11,8 @@ const optional = new Set([
   '--resident-budget-gib', '--checkpoint-pool-mib', '--vram-reserve-mib', '--ram-reserve-mib',
   '--conversation-cache-mib', '--conversation-cache-slots', '--conversation-cache-min-free-mib',
   '--conversation-cache-disk-mib', '--conversation-cache-disk-min-tokens', '--conversation-cache-dir',
+  '--expert-cache', '--ple-io', '--conversation-cache-page-lock', '--conversation-cache-eviction',
+  '--conversation-cache-park-mode', '--conversation-cache-min-tokens', '--conversation-idle-seconds',
 ]);
 const serverConsumed = new Set([
   '--host', '--port', '--alias', '--vision', '--fit-max-tokens', '--reasoning-effort', '--answer-room',
@@ -35,6 +38,7 @@ function compatibilityError(message) {
 
 export function createBasaltLaunchAdapter(runCommand) {
   const capabilities = new Map(), validated = new Map();
+  const describe = createBasaltModelCapabilities(runCommand);
   async function run(executable, args, signal) {
     try {
       const result = await runCommand(executable, args, {
@@ -47,11 +51,11 @@ export function createBasaltLaunchAdapter(runCommand) {
       return { stdout: error.stdout ?? '', stderr: error.stderr ?? '', ok: false };
     }
   }
-  return async function adapt({ executable, model, generatedArgs, extraArgs = [], signal, strictFlags = [] }) {
+  async function adapt({ executable, model, generatedArgs, extraArgs = [], signal, strictFlags = [], allowKvFallback = true }) {
     signal?.throwIfAborted();
     const root = dirname(dirname(executable));
     const binaryKey = JSON.stringify([identity(executable), identity(join(root, 'data', 'flags.toml')), identity(join(root, 'serve', 'config.py'))]);
-    const key = JSON.stringify([binaryKey, identity(model.path), model.architecture, generatedArgs, extraArgs, strictFlags]);
+    const key = JSON.stringify([binaryKey, identity(model.path), model.architecture, generatedArgs, extraArgs, strictFlags, allowKvFallback]);
     if (validated.has(key)) return structuredClone(validated.get(key));
     let caps = capabilities.get(binaryKey);
     if (!caps) {
@@ -79,8 +83,23 @@ export function createBasaltLaunchAdapter(runCommand) {
     }
     const nativeFlags = new Set(caps.native), serverFlags = new Set(caps.server);
     const extra = groups(extraArgs), customFlags = new Set(extra.map(group => flagName(group[0])));
-    const strict = new Set(strictFlags), omittedFlags = [];
+    const strict = new Set(strictFlags), omittedFlags = [], notes = [], valueOverrides = {};
     let generated = groups(generatedArgs.slice(2));
+    const modelCaps = await describe({ executable, model, signal });
+    function negotiateKv(formats) {
+      const group = [...generated, ...extra].findLast(group => flagName(group[0]) === '--kv');
+      const requested = group?.[1] ?? group?.[0].split('=')[1];
+      if (!requested || !formats || formats.supported.includes(requested)) return false;
+      const selected = compatibleBasaltKv(requested, formats);
+      if (!allowKvFallback || strict.has('--kv') || !selected) {
+        throw compatibilityError(`此模型不支持 KV 精度 ${requested}，可用精度：${formats.supported.join('、')}。`);
+      }
+      for (const item of [...generated, ...extra]) if (flagName(item[0]) === '--kv') item.splice(0, item.length, '--kv', selected);
+      valueOverrides.kv = selected;
+      notes.push(`当前模型与引擎不支持 KV 精度 ${requested}，本次自动使用 ${selected}；保留所选上下文，缓存精度不降低。`);
+      return true;
+    }
+    negotiateKv(modelCaps.kv);
     function omit(flag) {
       if (!optional.has(flag) || customFlags.has(flag) || strict.has(flag)) {
         throw compatibilityError(`${model.architecture || '此模型'} 不接受 ${flag}；请调整对应设置或更换兼容引擎。`);
@@ -110,6 +129,7 @@ export function createBasaltLaunchAdapter(runCommand) {
       signal?.throwIfAborted();
       const result = await run(executable, ['--model', model.path, '--gpu-plan', ...nativeWords(), '--help'], signal);
       const output = `${result.stderr ?? ''}\n${result.stdout ?? ''}`;
+      if (!result.ok && negotiateKv(parseBasaltKvFormats(output))) continue;
       const unknown = /(?:unknown (?:argument|option|flag)|unrecognized (?:arguments?|options?)|unsupported (?:argument|option|flag)):?\s+['"]?(--[a-z][a-z0-9-]*)\b/i.exec(output);
       if (!result.ok && unknown) {
         if (omittedFlags.includes(unknown[1])) throw compatibilityError(`无法排除不兼容参数 ${unknown[1]}。`);
@@ -120,13 +140,27 @@ export function createBasaltLaunchAdapter(runCommand) {
         throw compatibilityError((reason || output.trim() || '原生参数检查未通过。').slice(0, 900));
       }
       signal?.throwIfAborted();
-      const answer = { args: [...generatedArgs.slice(0, 2), ...generated.flat(), ...extraArgs], omittedFlags,
-        verified: true, notes: omittedFlags.length ? [`已按实际引擎和 ${model.architecture || '当前模型'} 架构跳过不适用参数：${omittedFlags.join('、')}；上下文和 KV 精度保持不变。`] : [] };
+      if (omittedFlags.length) notes.push(`已按实际引擎和 ${model.architecture || '当前模型'} 架构跳过不适用参数：${omittedFlags.join('、')}；上下文和 KV 精度保持不变。`);
+      const answer = { args: [...generatedArgs.slice(0, 2), ...generated.flat(), ...extra.flat()], omittedFlags, valueOverrides,
+        kvFormats: modelCaps.kv, verified: true, notes };
       remember(validated, key, answer, 128);
       return answer;
     }
     throw compatibilityError('参数检查超过允许次数。');
-  };
+  }
+  adapt.describe = describe;
+  return adapt;
+}
+
+/** Apply negotiated values to real ports and subsequent memory-plan probes too. */
+export function applyBasaltLaunchValues(args, compatibility) {
+  const overrides = compatibility?.valueOverrides ?? {};
+  const result = [];
+  for (const group of groups(args)) {
+    const key = flagName(group[0]) === '--kv' ? 'kv' : null;
+    result.push(...(key && overrides[key] != null ? ['--kv', String(overrides[key])] : group));
+  }
+  return result;
 }
 
 // Optional server defaults change between builds. Probe the selected binary

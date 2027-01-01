@@ -16,6 +16,20 @@ const memory = (changes = {}) => ({ kv: 'int8', context: 1048576, verdict: 'ram'
   host: { available: 24 * GiB, pinned: 8 * GiB, ple: 0, pageable: 0 }, ...changes });
 const value = (args, flag) => args[args.indexOf(flag) + 1];
 
+test('an old fixed-floor tuning refused by the native architecture is repaired to a dynamic pool before launch', async () => {
+ const m={...model,architecture:'mistral5',max_context:131072};
+ const calls=[];
+ const result=await planBasaltKvPlacement({model:m,options:{values:{kv_pool:16384}},executable:'engine.exe',port:18500,buildArgs:buildBasaltArgs,
+  runCommand:async(_exe,args)=>{
+   const pool=value(args,'--kv-pool');calls.push(pool);
+   return {stdout:JSON.stringify({memory:memory({context:131072,verdict:pool==='on'?'fits':'no',why:pool==='on'?'':'mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots state; no floor'})})};
+  }});
+ assert.deepEqual(calls,['16384','on']);
+ assert.equal(result.launchValues.kv_pool,0);
+ assert.match(result.notes.join('\n'),/原生动态池/);
+ assert.equal(m.max_context,131072);assert.equal(m.kv,'int8');
+});
+
 test('native plan validation rejects incomplete, stale and malformed allocator readings', () => {
   const options = { context: model.max_context, kv: 'int8' };
   assert.equal(nativeMemoryPlan('oops', options), null);

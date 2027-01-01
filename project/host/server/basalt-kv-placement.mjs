@@ -96,6 +96,16 @@ export async function planBasaltKvPlacement({ model, options, executable, port, 
   try {
     let baseline = await query(null);
     if (!baseline) return unchanged('原生引擎未提供完整的内存规划，保留当前缓存方案。');
+    // Some architectures accept --kv-pool but have no fixed-floor contract.
+    // Old shared defaults/tunings can carry a Qwen floor into these models.
+    // Follow the actual native diagnostic, never change the context/precision.
+    if (options.persist !== false && /--kv-pool[^\r\n]*(?:no floor|not supported)/i.test(baseline.why ?? '')) {
+      launchValues.kv_pool = 0;
+      floorRepaired = true;
+      const checked = await query(null);
+      if (checked) baseline = checked;
+      notes.push('当前模型不支持固定 KV 启动保底，已改用引擎原生动态池；上下文与缓存精度保持不变。');
+    }
     let failure = nativeMemoryFailure(baseline);
     confirmedFailure = failure;
     // Only the engine's explicit KV-floor capacity is actionable. This changes

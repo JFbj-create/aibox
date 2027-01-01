@@ -106,6 +106,7 @@ export function createBasaltPlatform({ native, directory, defaultModelDirectory,
         else if (/^\/api\/basalt\/models\/[^/]+\/engine$/.test(path) && method === 'POST') result = native.saveModelEngine(decodeURIComponent(path.split('/')[4]), await readBody(req));
         else if (/^\/api\/basalt\/models\/[^/]+\/rescan$/.test(path) && method === 'POST') result = native.rescanModel(decodeURIComponent(path.split('/')[4]));
         else if (path === '/api/basalt/model-options' && method === 'GET') result = { fields: native.modelOptions(url.searchParams.get('engine')) };
+        else if (path === '/api/basalt/model-capabilities' && method === 'GET') result = await native.modelCapabilities(url.searchParams.get('model'), url.searchParams.get('engine'));
         else if (path === '/api/basalt/engines' && method === 'GET') result = engineState();
         else if (/^\/api\/basalt\/engines\/comfyui\/(settings|check|install)$/.test(path) && method === 'POST') { const action=path.split('/').at(-1);result=action==='check'?await comfy.check():action==='install'?comfy.install():comfy.configure(await readBody(req)); }
         else if (path === '/api/basalt/engines/update-all' && method === 'POST') result = await updateAll(false);

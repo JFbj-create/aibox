@@ -1,0 +1,197 @@
+{
+  "at": "2026-12-28T15:09:23.462Z",
+  "source": "F:/balast/work/converter-sources/basalt-0.11.0",
+  "base": "Basalt 0.11.0 custom source; binary identity and build inputs are recorded separately",
+  "files": [
+    {
+      "file": "include/basalt/core/vmm.hpp",
+      "sha256": "fb31c1de613e01614b7d879a801096347647a31b0ef7d17b2b1989cc3e05d514",
+      "baselineSha256": "63722c69cddb9a5ea57dfde87c69bbd6aa4d23b175598224535590ebda193f8d",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/core/vmm.hpp"
+    },
+    {
+      "file": "src/core/vmm.cpp",
+      "sha256": "cce957725b7d79ecfccacdb83409cb8242062df9ade87d04554513ff99705924",
+      "baselineSha256": "34151f5dfc9075c7cbf163ea7497c1d7861cb5a28d11bc1dfcfbdd55ec0422b5",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/core/vmm.cpp"
+    },
+    {
+      "file": "include/basalt/core/elastic_array.hpp",
+      "sha256": "82e7f2c63d29d960a29f51a13ab10f2018dd27d4c15ed5591c28b2965eb853cb",
+      "baselineSha256": "120ce0e32a359293ae4e3e91a8a833cc27300415e3936923c8967a2d5624e286",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/core/elastic_array.hpp"
+    },
+    {
+      "file": "src/core/elastic_array.cpp",
+      "sha256": "76142246a966167643a0a71ed73693984fe78ce734a21ee6aba724510ae24e50",
+      "baselineSha256": "3423df6035ad1e5baec83f1d8ba1083516c15f2d0f380ff01eb45b1b1476f9e5",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/core/elastic_array.cpp"
+    },
+    {
+      "file": "include/basalt/models/qwen4exp/decode/kv_arena.hpp",
+      "sha256": "f14d81e7c8c4bc28be5492dafa8d5662f874eabfc880ce2bd67ceb0335a6f922",
+      "baselineSha256": "130a4574e572d2a0ef63a514f760205777a42494cc2dde2a579c6f43a7276224",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/models/qwen4exp/decode/kv_arena.hpp"
+    },
+    {
+      "file": "src/models/qwen4exp/decode/kv_arena.cpp",
+      "sha256": "2480a85edcb2f329f8f775f375ce50ea708c97b4f667873134f194bb050a5c36",
+      "baselineSha256": "5fcef2a4bf7979e8d33dab4c9763f494c674601f670a6e362572218292cb5df6",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/models/qwen4exp/decode/kv_arena.cpp"
+    },
+    {
+      "file": "include/basalt/models/qwen4exp/decode/session.hpp",
+      "sha256": "d41ba4b26b03a0c5283748945d5464c0fbcfe3d99f516c94652fac544ba7337a",
+      "baselineSha256": "a6ebed55d6fd6ab99b035a7442892f9142ec789d9f5f2ae9a08f05c87744f70b",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/models/qwen4exp/decode/session.hpp"
+    },
+    {
+      "file": "src/models/qwen4exp/decode/session.cpp",
+      "sha256": "b08f4e76f0387013bd5a703c4bc4bbaffebef4699ac9638319e6adc0c8beaad4",
+      "baselineSha256": "ff3b66e36ed71f37b954366c5e13886def7490cb1914377d3e35eed12af9b524",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/models/qwen4exp/decode/session.cpp"
+    },
+    {
+      "file": "src/models/qwen4exp/decode/layer.cpp",
+      "sha256": "8b6df75dc804da463dea0b7fc45db84adc8a224c9fbbca8192d8e73473c85e87",
+      "baselineSha256": "b222e9851bcc460877f5f959c537f92a2b8100234096e545edbbdb8df0c145c1",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/models/qwen4exp/decode/layer.cpp"
+    },
+    {
+      "file": "src/models/qwen4exp/serve/kv.cpp",
+      "sha256": "f7e1e04b872184c5ef8a09de7a13386df8f3b7fc35605659d7f05570b9039859",
+      "baselineSha256": "d337e4870680dfef9a3b779bccf34f26025b9626d9b1c7e0aa58c96987b964c7",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/models/qwen4exp/serve/kv.cpp"
+    },
+    {
+      "file": "include/basalt/core/ram_load.hpp",
+      "sha256": "b84b2584bd0fd14f466f38988d68286b7d2a8d977d1037d6bcda8d345a44d634",
+      "baselineSha256": "12560afb28ca435fb4581716e9c6f7b6f153584449545c1fe736bcd6348e83f5",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/core/ram_load.hpp"
+    },
+    {
+      "file": "src/core/ram_load.cpp",
+      "sha256": "867f76212ef1092be646b659ba105e9281f20e181bd357f236d315c89256cfeb",
+      "baselineSha256": "14f41ab8734c4c2bfb7a65762c9687c529e1d4f3bc089fe323597b1ea2457115",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/core/ram_load.cpp"
+    },
+    {
+      "file": "include/basalt/core/expert_source.hpp",
+      "sha256": "458b7db73e78ca56dacfd7b50fdfb67b840f8e02ecb505c6a872875e2943bdbd",
+      "baselineSha256": "99ff33c907b0549d917bbf77a15b65d49297bde96f79f772254ad8044cd114fa",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/core/expert_source.hpp"
+    },
+    {
+      "file": "src/core/expert_source_complement.cpp",
+      "sha256": "5b364099ccfa8475b50a319b39533f6a6969ef3c93cab1ff693c2965edfef594",
+      "baselineSha256": "a0490065a346d73612fd46b0f7ba9717c491802263b86db056c2460824b2619d",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/core/expert_source_complement.cpp"
+    },
+    {
+      "file": "include/basalt/platform/memory.hpp",
+      "sha256": "b342d47cf2ecc554aa2293ff0a600d5b31e725fe80c3506b914ec1bee8a1f5dc",
+      "baselineSha256": "38cdc6cc3ffc0217d015089ca7ae325aeb6789675de4874f4e0724c6438c3a18",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/include/basalt/platform/memory.hpp"
+    },
+    {
+      "file": "src/platform/memory_advise.cpp",
+      "sha256": "f85b77afd41ceadea8a49175e46803cf6f9bb16307043fe24d0d69687e657f85",
+      "baselineSha256": "00f0d9af7866c64532b28d22a4b6c942a476ee71fb50d8d432459ba5aa095324",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/src/platform/memory_advise.cpp"
+    },
+    {
+      "file": "tests/core/elastic_array_test.cpp",
+      "sha256": "bcc06d8465b3afa29d4a664b7b7b620e65d302192f8e2bcf27781248b053ab0b",
+      "baselineSha256": "2d4d232bbc800572fe29778f20d7a3c88205279e1317578815a67fd1ca92b1e8",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/tests/core/elastic_array_test.cpp"
+    },
+    {
+      "file": "tests/core/kv_arena_test.cpp",
+      "sha256": "e82a0e884fd44f66a4e91c176021988d977ac24a14f45f07c2b0b8bfa6848ca0",
+      "baselineSha256": "2a637cc43eb0de3733763c12e19c50e3e8367c70bf0c732d49680c821805ce61",
+      "baseline": "F:/balast/backups/gpu-first-kv-1798382600/tests/core/kv_arena_test.cpp"
+    },
+    {
+      "file": "src/models/qwen4exp/serve/vision.cpp",
+      "sha256": "03cb531f47f9e61013aea0c5410cf8c121ad1f74ee88592a1c6f056d584914cf",
+      "baselineSha256": "51dfd819e1a06779c2593f0bcacaea44b37b76456aeaa47611eb46bc5e0622f1",
+      "baseline": "F:/balast/work/kv-continuation-repair/before-native/src/models/qwen4exp/serve/vision.cpp"
+    },
+    {
+      "file": "include/basalt/core/kv_placement.hpp",
+      "sha256": "47560c4ad2b8f88600067dba4a801ea3698affe969ceb4aef0faba29170bb653",
+      "baselineSha256": "47560c4ad2b8f88600067dba4a801ea3698affe969ceb4aef0faba29170bb653",
+      "baseline": "F:/balast/work/kv-admission-repair/before/include/basalt/core/kv_placement.hpp"
+    },
+    {
+      "file": "tests/core/file_expert_homes_test.cpp",
+      "sha256": "22cc41c1530e15cc33d19ac0cd65c70cb5c1f28ab315c557fa6d783fd9417f4c",
+      "baselineSha256": "884bfaea0652018cd7414f29a96c5a3dc9e75d8427eb529e88ea4dea7684af24",
+      "baseline": "F:/balast/work/kv-continuation-repair/before-native/tests/core/file_expert_homes_test.cpp"
+    },
+    {
+      "file": "include/basalt/core/expert_cache.hpp",
+      "sha256": "7b8d39829897bd155876c44d9abd57e7deea5b4235efdf21b4b28bfdf4c5cd91",
+      "baselineSha256": "25801f6959538704a085af0941fdf09bcc88364c86ddcf9381bb26eedf3d666a",
+      "baseline": "F:/balast/work/kv-continuation-repair/before-native/include/basalt/core/expert_cache.hpp"
+    },
+    {
+      "file": "src/core/expert_cache.cpp",
+      "sha256": "aba60e9a206521c46f6ca6bd1009b89868ca61f26bc8853a374200330f25e109",
+      "baselineSha256": "20d94991b19fed4244aba4ade2cf767240edf1f9a80e263b2fb47dd13c1d20ba",
+      "baseline": "F:/balast/work/kv-continuation-repair/before-native/src/core/expert_cache.cpp"
+    },
+    {
+      "file": "tests/core/expert_cache_segmented_test.cpp",
+      "sha256": "50b004950802405876f549eb8c6b6a0682689e19e337c42c9a6ca44c98fe239e",
+      "baselineSha256": "d26284a155e5a97d03814d128a55fc6fca85754359d778a8c9bd888bead56ba2",
+      "baseline": "F:/balast/work/kv-continuation-repair/before-native/tests/core/expert_cache_segmented_test.cpp"
+    },
+    {
+      "file": "src/models/qwen4exp/serve/engine.hpp",
+      "sha256": "718109487ab71988990f2696cc84647532637a30bcd3651db1680a95d8114cb4",
+      "baselineSha256": "98a55c9621b81ad591c67e6b7b3c611c2a0f6d79beb5f8dabfe85339d4db26f3",
+      "baseline": "F:/balast/work/kv-admission-repair/before/src/models/qwen4exp/serve/engine.hpp"
+    },
+    {
+      "file": "src/program/serve/commands.cpp",
+      "sha256": "8a41c651f4c0ab9777c482e0720ac7773173ad4c549e2883abc04a3c0365d8cf",
+      "baselineSha256": "16122b5a167b8b66ca2ce6f5d51e81f921c0674a4089c79ce7cbc5e510feef75",
+      "baseline": "F:/balast/work/kv-admission-repair/before/src/program/serve/commands.cpp"
+    }
+  ],
+  "patchSha256": "db2125bff912e48315492ada56bc162a575f2a6442e9b0e04c9752067d95346b",
+  "additionalFiles": [
+    {
+      "file": "docs/gpu-first-kv.md",
+      "purpose": "native placement design and scope"
+    }
+  ],
+  "latestValidation": "F:/balast/work/kv-tune-adaptive",
+  "fullContextValidation": {
+    "historical": {
+      "historical": {
+        "historical": {
+          "historical": {
+            "coldInputTokens": 1038927,
+            "coldBinarySha256": "4c5dc59d07136515d36340cce7b3e51315ccdb3026fcf625d2166cecb2ab68d5",
+            "coldReport": "F:/balast/work/kv-continuation-repair/fair-million.json",
+            "finalBinarySha256": "28ada4711c2390885772c0bd307b24db0f418c8a628d6d10c2e5178c7073783f",
+            "finalReport": "F:/balast/work/kv-continuation-repair/final-million-v8.json",
+            "finalRun": "Restart, disk cache restore, continuation, image, separate 129K conversation, return to long conversation",
+            "repeatedGrowthReport": "F:/balast/work/kv-continuation-repair/final-continuity.json",
+            "repeatedGrowthStatus": "stopped at user request",
+            "completedGrowthRequests": 3,
+            "requiredChecksPassed": true,
+            "at": "2026-12-28T11:04:53.964Z"
+          },
+          "currentBuild": "Not stress tested; user requested direct repair without another long-context benchmark"
+        },
+        "currentBuild": "Not stress tested; user requested direct repair without another long-context benchmark"
+      },
+      "currentBuild": "Not stress tested; no throughput claim for this build"
+    },
+    "currentBuild": "Not stress tested; no throughput claim for this build"
+  },
+  "latestRepair": "GPU index table and graph pressure recovery, KV growth and hot-page placement, capacity-aware native tiering"
+}

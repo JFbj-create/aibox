@@ -1,0 +1,54 @@
+{
+  "version": "0.2.47",
+  "hotfix": "model-kv-capabilities",
+  "typecheck": "passed",
+  "frontendBuild": "passed",
+  "regressionTests": {
+    "passed": 140,
+    "failed": 0
+  },
+  "installedFilesVerified": 119,
+  "installedUI": {
+    "model": "mistral5",
+    "kv": {
+      "supported": [
+        "fp8",
+        "int8"
+      ],
+      "default": "fp8"
+    },
+    "availableSettings": 23,
+    "unavailableSettings": [
+      "drafting",
+      "prefill",
+      "prefill_cpu_share",
+      "mtp_window",
+      "ple_inflight",
+      "adapt_swaps",
+      "kv_resident",
+      "ple_io",
+      "adapt_every"
+    ],
+    "saved": {
+      "kv": "fp8",
+      "conversation_cache_mib": 1536
+    },
+    "pageErrors": [],
+    "screenshot": "F:/balast/work/aibox-0.2.47-kv-compat/model-settings.png"
+  },
+  "nativeParameterCheck": {
+    "kv": {
+      "supported": [
+        "fp8",
+        "int8"
+      ],
+      "default": "fp8"
+    },
+    "compatibility": {
+      "kv": "fp8"
+    },
+    "pool": "on"
+  },
+  "actualInferenceTested": false,
+  "nativeMemoryWarning": "--max-context 131072 needs 1636 MiB, 1609 MiB available; lower --max-context or use --kv int8"
+}

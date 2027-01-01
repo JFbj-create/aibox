@@ -8,6 +8,13 @@ import { createServer } from 'node:net';
 import { createNativeControl, buildBasaltArgs, normalizeBasaltMetrics, basaltLoadProgress } from '../server/basalt-control.mjs';
 import { basaltFixture } from './helpers/local-basalt.mjs';
 const model={id:'qwen4-test',name:'Qwen4 test',alias:'test-model',path:'D:/models/test.basalt',kv:'nvfp4',max_context:32768,contextExplicit:true};
+test('native dynamic KV pools avoid a Qwen-specific fixed floor on other architectures and zero means on', () => {
+ const value = (args, flag) => args[args.indexOf(flag) + 1];
+ assert.equal(value(buildBasaltArgs({...model, architecture:'mistral5'}, {}, 18500),'--kv-pool'),'on');
+ assert.equal(value(buildBasaltArgs({...model, architecture:'qwen4exp'}, {}, 18500),'--kv-pool'),'16384');
+ assert.equal(value(buildBasaltArgs({...model, architecture:'qwen4exp'}, {values:{kv_pool:0}}, 18500),'--kv-pool'),'on');
+ assert.equal(value(buildBasaltArgs({...model, architecture:'mistral5'}, {values:{kv_pool:8192}}, 18500),'--kv-pool'),'8192');
+});
 test('Basalt arguments keep model paths with spaces as one argument and honor load options',()=>{
  const args=buildBasaltArgs({...model,path:'D:/my models/test pack.basalt',gpu:'0,1',extra_args:'--api-key "local test key"'},{context:65536,vision:'no',values:{drafting:'off'}},18501);
  assert.equal(args[1],'D:/my models/test pack.basalt');
